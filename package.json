@@ -1,8 +1,1 @@
-{
-  "name": "prana-ceo-dashboard",
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "@vercel/functions": "3.9.7"
-  }
-}
+{"private":true,"type":"module","dependencies":{"@ai-sdk/anthropic":"^4.0.107","@neondatabase/serverless":"1.0.2","@vercel/functions":"3.9.7","ai":"7.0.118"}}

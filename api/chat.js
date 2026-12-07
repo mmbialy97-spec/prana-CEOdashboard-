@@ -1,3 +1,4 @@
+import '../membership-accounting.js';
 const AI_TIMEOUT_MS = 24000;
 const MAX_HISTORY_WEEKS = 300;
 
@@ -6,18 +7,22 @@ const CHART_METRICS = {
   founder_members: metric('Founder', 'number', '#264653', week => week.member_product_counts?.Founder),
   prana_members: metric('Prana', 'number', '#356C98', week => week.member_product_counts?.Prana),
   prana_plus_members: metric('Prana Plus', 'number', '#C17F24', week => week.member_product_counts?.['Prana Plus']),
-  new_members: metric('New Members', 'number', '#2D6A4F', week => week.membership?.new_this_week),
-  churned_members: metric('Churned Members', 'number', '#B94040', week => week.membership?.churned_this_week),
-  net_growth: metric('Net Growth', 'number', '#356C98', week => week.membership?.net_growth),
+  founder_change: metric('Founder Change', 'number', '#264653', week => week.membership?.product_changes?.Founder),
+  prana_change: metric('Prana Change', 'number', '#356C98', week => week.membership?.product_changes?.Prana),
+  prana_plus_change: metric('Prana Plus Change', 'number', '#C17F24', week => week.membership?.product_changes?.['Prana Plus']),
+  net_growth: metric('Net Active Change', 'number', '#356C98', week => week.membership?.net_growth),
   failed_payments: metric('Failed Payments', 'number', '#D26448', week => week.membership?.failed_payment_count),
   green_members: metric('Healthy', 'number', '#2D6A4F', week => week.health_summary?.green),
   amber_members: metric('At Risk', 'number', '#C17F24', week => week.health_summary?.amber),
   red_members: metric('Urgent', 'number', '#B94040', week => week.health_summary?.red),
   mrr: metric('MRR', 'currency', '#2D6A4F', week => week.revenue?.mrr),
-  weekly_sales: metric('Weekly Sales', 'currency', '#356C98', week => week.revenue?.total_weekly),
-  pack_and_class: metric('Pack & Class Sales', 'currency', '#C17F24', week => week.revenue?.pack_and_class),
+  weekly_sales: metric('Weekly MindBody Automation Revenue', 'currency', '#356C98', week => week.revenue?.pack_and_class),
+  pack_and_class: metric('MindBody Automation Revenue', 'currency', '#C17F24', week => week.revenue?.pack_and_class),
+  automation_fees: metric('MindBody Fees', 'currency', '#B94040', week => week.revenue?.automation_breakdown?.fees),
+  automation_single_sessions: metric('MindBody Single Sessions', 'currency', '#356C98', week => week.revenue?.automation_breakdown?.single_sessions),
+  automation_packs: metric('MindBody Packs', 'currency', '#C17F24', week => week.revenue?.automation_breakdown?.packs),
+  automation_other: metric('Other Revenue', 'currency', '#6F5A8A', week => week.revenue?.automation_breakdown?.other),
   revenue_per_member: metric('Revenue / Member', 'currency', '#6F5A8A', week => week.revenue?.revenue_per_member),
-  churn_rate: metric('Churn Rate', 'percent', '#B94040', week => week.membership?.churn_rate_pct),
   mrr_share: metric('MRR Share', 'percent', '#2D6A4F', week => week.revenue?.mrr_pct),
   avg_member_visits: metric('Avg Visits / Member', 'decimal', '#C17F24', week => week.avg_member_visits ?? week.avg_founder_visits),
   total_visits: metric('Total Visits', 'number', '#356C98', week => week.attendance?.total_visits),
@@ -40,7 +45,7 @@ export default async function handler(req, res) {
     const historyWeeks = normaliseHistory(history, current);
     const chatHistory = Array.isArray(messages) ? messages.slice(-8) : [];
     const payload = {
-      current: compactWeek(current),
+      current: { ...compactWeek(current), ...historyWeeks.find(week => week.week_of === current.week_of) },
       previous: previous ? compactWeek(previous) : null,
       history: historyWeeks,
     };
@@ -133,10 +138,10 @@ function normaliseHistory(history, current) {
   const byWeek = new Map();
   [...(Array.isArray(history) ? history : []), current]
     .filter(week => /^\d{4}-\d{2}-\d{2}$/.test(String(week?.week_of || '')))
-    .forEach(week => byWeek.set(week.week_of, compactTrendWeek(week)));
-  return [...byWeek.values()]
-    .sort((a, b) => a.week_of.localeCompare(b.week_of))
-    .slice(-MAX_HISTORY_WEEKS);
+    .forEach(week => byWeek.set(week.week_of, { ...week, membership: { ...week.membership }, revenue: { ...week.revenue } }));
+  const sorted = [...byWeek.values()].sort((a, b) => a.week_of.localeCompare(b.week_of));
+  sorted.forEach((week, index) => globalThis.PranaMembership.reconcile(week, sorted[index - 1]));
+  return sorted.slice(-MAX_HISTORY_WEEKS).map(compactTrendWeek);
 }
 
 function compactTrendWeek(week) {
@@ -149,15 +154,17 @@ function compactTrendWeek(week) {
       mrr: finite(revenue.mrr),
       total_weekly: finite(revenue.total_weekly),
       pack_and_class: finite(revenue.pack_and_class),
+      automation_breakdown: revenue.automation_breakdown ? Object.fromEntries(
+        ['fees','single_sessions','packs','other'].map(key => [key, finiteOrNull(revenue.automation_breakdown[key])])
+      ) : null,
       mrr_pct: finite(revenue.mrr_pct),
       revenue_per_member: finite(revenue.revenue_per_member),
     },
     membership: {
       active_count: finite(membership.active_count),
-      new_this_week: finite(membership.new_this_week),
-      churned_this_week: finite(membership.churned_this_week),
-      net_growth: finite(membership.net_growth),
-      churn_rate_pct: finite(membership.churn_rate_pct),
+      net_growth: finiteOrNull(membership.net_growth),
+      product_changes: Object.fromEntries(globalThis.PranaMembership.PLANS.map(plan => [plan, finiteOrNull(membership.product_changes?.[plan])])),
+      mrr_change: finiteOrNull(membership.mrr_change),
       failed_payment_count: finite(membership.failed_payment_count),
     },
     health_summary: numericObject(week.health_summary),
@@ -260,8 +267,8 @@ function inferChartRequests(question) {
 
   if (/founder|prana plus|member mix|membership mix|tier/.test(text)) add('founder_members', 'prana_members', 'prana_plus_members');
   if (/\bactive\b|headcount/.test(text) || (/member|membership/.test(text) && !/mix|tier|new|join|churn|cancel|lost/.test(text))) add('active_members');
-  if (/new|join|acquisition/.test(text)) add('new_members');
-  if (/churn|cancel|lost/.test(text) && !/churn rate/.test(text)) add('churned_members');
+  if (/change|difference/.test(text) && /founder|prana|tier|plan/.test(text)) add('founder_change', 'prana_change', 'prana_plus_change');
+  if (/new|join|acquisition|churn|cancel|lost/.test(text)) add('net_growth');
   if (/net|growth/.test(text)) add('net_growth');
   if (/failed payment|payment issue/.test(text)) add('failed_payments');
   if (/health|at risk|urgent|retention/.test(text)) add('green_members', 'amber_members', 'red_members');
@@ -269,7 +276,7 @@ function inferChartRequests(question) {
   if (/revenue per member/.test(text)) add('revenue_per_member');
   else if (/weekly sales|total revenue|revenue/.test(text)) add('weekly_sales');
   if (/pack|class sales/.test(text)) add('pack_and_class');
-  if (/churn rate/.test(text)) add('churn_rate');
+  if (/mindbody|automation revenue|revenue categor|fees|single session/.test(text)) add('automation_fees', 'automation_single_sessions', 'automation_packs', 'automation_other');
   if (/mrr share|mrr percent|mrr percentage/.test(text)) add('mrr_share');
   if (/average visit|avg visit|engagement|visit frequency/.test(text)) add('avg_member_visits');
   if (/total visit|attendance volume/.test(text)) add('total_visits');
@@ -297,8 +304,7 @@ function constrainChartRequests(requests, question) {
     let metrics = Array.isArray(request?.metrics) ? request.metrics.map(canonicalMetric).filter(Boolean) : [];
     if (explicitFlowComparison && !/\bactive\b|headcount/.test(text)) {
       metrics = metrics.filter(key => key !== 'active_members');
-      if (!metrics.includes('new_members')) metrics.push('new_members');
-      if (!metrics.includes('churned_members')) metrics.push('churned_members');
+      metrics = ['net_growth'];
     }
     const forcedType = /\bbar\b/.test(text) ? 'bar' : /\bline\b|trend line/.test(text) ? 'line' : request?.type;
     return { ...request, type:forcedType, metrics };
@@ -322,10 +328,10 @@ function canonicalMetric(value) {
     active: 'active_members',
     members: 'active_members',
     membership: 'active_members',
-    joins: 'new_members',
-    new: 'new_members',
-    churn: 'churned_members',
-    cancellations: 'churned_members',
+    joins: 'net_growth',
+    new: 'net_growth',
+    churn: 'net_growth',
+    cancellations: 'net_growth',
     revenue: 'weekly_sales',
     sales: 'weekly_sales',
     visits: 'avg_member_visits',
@@ -394,9 +400,10 @@ Answer style:
 - If the data is insufficient, say "Not in uploaded data" and name the exact missing field.
 
 Business rules:
+- Membership uses only active-member counts for Founder, Prana and Prana Plus. Monthly rates are $200, $249 and $379 respectively. MRR is count times rate summed over those three plans. Weekly changes are current plan counts minus the preceding week's plan counts. No cancellation, pause, join or status inference is permitted. If asked about these events, state that only net active-member changes are measured. Null means unavailable, not zero.
 - Active Founder, Prana, and Prana Plus members are the core business. Prioritize active member retention, MRR, churn, visit frequency, payment recovery, and class capacity.
 - MRR is already calculated by the dashboard from active members and their monthly amounts. Do not invent another formula.
-- Weekly Sales means MRR plus non-autopay revenue.
+- Member revenue is monthly MRR. MindBody automation revenue is weekly sales outside the three core membership products. Never add one weekly automation figure to monthly MRR and call it weekly sales or total revenue. Monthly total revenue is current MRR plus all uploaded automation weeks assigned to that reporting month.
 - Reformer Pilates is separate paid service unless the uploaded membership data says otherwise.
 - Legacy JSON keys containing "founder" may represent all active paid members. Use member_product_counts to distinguish Founder, Prana, and Prana Plus.
 - class_schedule is optional uploaded current schedule data. When present, use it for concrete class schedule recommendations and compare it against class_data attendance patterns.
