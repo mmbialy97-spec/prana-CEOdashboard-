@@ -261,8 +261,16 @@ body{font-family:var(--body);background:var(--bg);color:var(--ink);min-height:10
 </head>
 <body>
 <div id="root"></div>
+<script src="/membership-accounting.js"></script>
+<script src="/retention-accounting.js"></script>
+<script src="/dashboard-details.js"></script>
 <script>
 // ─── CONFIG ───────────────────────────────────────────────────────
+
+const API_DASHBOARD_MODE = typeof location !== 'undefined' &&
+  (location.pathname === '/api-dashboard' || location.pathname.startsWith('/api-dashboard/') ||
+    new URLSearchParams(location.search).get('source') === 'api');
+const DASHBOARD_READ_ENDPOINT = API_DASHBOARD_MODE ? '/api/api-dashboard-read' : '/api/read';
 
 const EXPECTED = [
   {key:'01_sales',                  label:'Sales Report',               group:'Revenue'},
@@ -279,6 +287,8 @@ const EXPECTED = [
   {key:'12_class_visit',            label:'Class Visit Report',         group:'Attendance'},
 ];
 const OPTIONAL = [
+  {key:'14_visit_history',label:'90-day attendance history',group:'Retention',aliases:['14_visit_history','visit_history','attendance_history']},
+  {key:'15_member_directory',label:'Client directory',group:'Retention',aliases:['15_member_directory','member_directory','client_directory']},
   {
     key:'13_class_schedule',
     label:'Current Class Schedule',
@@ -336,6 +346,14 @@ function renderLoading() {
 }
 
 function renderEmpty() {
+  if (API_DASHBOARD_MODE) return `
+  <div class="page fu">
+    ${renderHeader()}
+    <div class="card"><div class="empty">
+      <div class="empty-title">API replica unavailable</div>
+      <div class="empty-sub">The separate API data adapter could not load. The live CSV dashboard has not been changed.</div>
+    </div></div>
+  </div>`;
   return `
   <div class="page fu">
     ${renderHeader()}
@@ -383,7 +401,7 @@ function renderUpload() {
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
       <div>
         <div style="font-family:var(--display);font-size:20px;color:var(--ink)">Upload Weekly Reports</div>
-        <div style="font-size:13px;color:var(--ink-3);margin-top:3px">Select all ${REQUIRED_COUNT} weekly CSVs, plus optional class schedule</div>
+        <div style="font-size:13px;color:var(--ink-3);margin-top:3px">${REQUIRED_COUNT} weekly CSVs · additional retention and schedule exports below</div>
       </div>
       <button class="btn-secondary" onclick="${state.dashData ? 'showDashboard()' : 'showEmpty()'}">← Back</button>
     </div>
@@ -395,7 +413,7 @@ function renderUpload() {
         ${allReady ? `
           <div class="done-icon">✓</div>
           <div class="done-title">All ${REQUIRED_COUNT} required reports loaded</div>
-          <div class="done-sub" style="margin-top:4px">${optionalLoaded ? 'Class schedule included · ' : ''}Ready to process</div>
+          <div class="done-sub" style="margin-top:4px">${optionalLoaded ? optionalLoaded + ' additional exports included · ' : ''}Ready to process</div>
         ` : `
           <div class="drop-icon">
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -404,7 +422,7 @@ function renderUpload() {
             </svg>
           </div>
           <div class="drop-title">${loaded === 0 ? `Drop all ${REQUIRED_COUNT} required CSV files here` : `${loaded} of ${REQUIRED_COUNT} required loaded — add remaining files`}</div>
-          <div class="drop-sub">optional: add current_class_schedule.csv too</div>
+          <div class="drop-sub">Additional exports: visit history, client directory, class schedule</div>
         `}
       </div>
 
@@ -463,13 +481,18 @@ function renderUpload() {
           <div class="file-row ${status === 'ok' ? 'ok' : status === 'error' ? 'error' : ''}">
             <span class="dot" style="background:${status === 'ok' ? 'var(--green)' : status === 'error' ? 'var(--red)' : 'transparent'};border:${status === 'waiting' ? '1.5px dashed var(--ink-3)' : 'none'}"></span>
             <div class="file-name">${label}</div>
-            <div class="file-key">current_class_schedule.csv</div>
+            <div class="file-key">${key}.csv</div>
             ${status === 'ok'    ? `<div class="file-rows">${entry.rows.length} rows</div>` : ''}
             ${status === 'error' ? `<div class="file-err">parse error</div>` : ''}
           </div>`;
         }).join('')}
       </div>
-      <div style="font-size:11px;color:var(--ink-3);line-height:1.5;margin-top:10px">Used by Chat and Classes to compare actual attendance against the current schedule.</div>
+      <div style="font-size:12px;color:var(--ink-3);line-height:1.5;margin-top:10px">Visit history: Attendance Analysis for all clients, services and locations, covering the last 90 days. Include signed-in, absent and cancelled entries. Client directory: exact Client ID, name, email, phone and membership start date. Keep IDs as text.</div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:12px">
+        <label>History export from <input type="date" aria-label="History export from" value="${state.historyStart||''}" onchange="state.historyStart=this.value"></label>
+        <label>History export through <input type="date" aria-label="History export through" value="${state.historyEnd||''}" onchange="state.historyEnd=this.value"></label>
+      </div>
+      <div style="font-size:12px;margin-top:8px">Use the exact export date range, including days with no visits. Weekly membership and revenue dates stay separate.</div>
     </div>
 
     ${state.error ? `
@@ -483,7 +506,24 @@ function renderUpload() {
 
 // ─── Helpers ─────────────────────────────────────────────────────
 function fmtC(n) { return '$' + (n||0).toLocaleString(); }
+function fmtRevenue(n) {
+  if (!Number.isFinite(n)) return '—';
+  return '$' + n.toLocaleString(undefined, {minimumFractionDigits:Number.isInteger(n)?0:2, maximumFractionDigits:2});
+}
 function fmtPct(n) { return (n||0) + '%'; }
+function formatDashboardDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'date unavailable' :
+    new Intl.DateTimeFormat('en-US', {month:'long',day:'numeric',year:'numeric',timeZone:'UTC'}).format(date);
+}
+function formatReportingWeek(weekOf) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(weekOf || ''))) return weekOf || 'unknown';
+  const start = new Date(weekOf + 'T12:00:00Z');
+  const end = new Date(start);
+  end.setUTCDate(end.getUTCDate() + 6);
+  const monthDay = date => new Intl.DateTimeFormat('en-US', {month:'long',day:'numeric',timeZone:'UTC'}).format(date);
+  return monthDay(start) + '–' + (start.getUTCMonth() === end.getUTCMonth() ? end.getUTCDate() : monthDay(end)) + ', ' + end.getUTCFullYear();
+}
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, ch => ({
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
@@ -553,27 +593,47 @@ function memberProductFromText(value) {
 function memberProductPrice(key) {
   return MEMBER_PRODUCTS.find(p => p.key === key)?.price || DEFAULT_MEMBER_PRICE;
 }
+function automationRevenueCategory(itemName) {
+  const item = normProductText(itemName);
+  if (/\b(no show|late cancel).*\bfee\b|\bfee\b/.test(item)) return 'fees';
+  if (/\bsingle session\b/.test(item)) return 'single_sessions';
+  if (/\bpack\b/.test(item)) return 'packs';
+  return 'other';
+}
+function reportingMonthForWeek(weekOf) {
+  const start = new Date(String(weekOf || '') + 'T00:00:00Z');
+  if (Number.isNaN(start.getTime())) return '';
+  start.setUTCDate(start.getUTCDate() + 6);
+  return start.toISOString().slice(0, 7);
+}
+function monthlyRevenueSummary(current, loadedWeeks) {
+  const month = reportingMonthForWeek(current?.week_of);
+  const byWeek = new Map();
+  [...(loadedWeeks || []), current].filter(week => week?.week_of).forEach(week => byWeek.set(week.week_of, week));
+  const weeks = [...byWeek.values()]
+    .filter(week => reportingMonthForWeek(week.week_of) === month && Number.isFinite(week.revenue?.pack_and_class))
+    .sort((a,b) => a.week_of.localeCompare(b.week_of));
+  const automation = Math.round(weeks.reduce((sum, week) => sum + week.revenue.pack_and_class, 0) * 100) / 100;
+  const member = Number.isFinite(current?.revenue?.mrr) ? current.revenue.mrr : 0;
+  const keys = ['fees','single_sessions','packs','other'];
+  const completeBreakdown = weeks.length > 0 && weeks.every(week => keys.every(key => Number.isFinite(week.revenue?.automation_breakdown?.[key])));
+  const breakdown = completeBreakdown ? Object.fromEntries(keys.map(key => [key,
+    Math.round(weeks.reduce((sum, week) => sum + week.revenue.automation_breakdown[key], 0) * 100) / 100
+  ])) : null;
+  return { month, weeks, automation, member, total:Math.round((member + automation) * 100) / 100, breakdown };
+}
 function productAliasMatches(text, alias) {
   const cleanAlias = normProductText(alias);
   if (!text || !cleanAlias) return false;
   if (text === cleanAlias) return true;
   if (cleanAlias === 'prana') return false;
-  return text.includes(cleanAlias);
+  return text.startsWith(cleanAlias) && /^(?:\s|\(|$)/.test(text.slice(cleanAlias.length));
 }
 function parseDateFlexible(value) {
-  const raw = String(value || '').trim().replace(/^Terminated (?:from|on)\s*/i, '').trim();
-  if (!raw) return null;
-  const mdy = raw.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s|$)/);
-  if (mdy) {
-    const month = Number(mdy[1]);
-    const day = Number(mdy[2]);
-    let year = Number(mdy[3]);
-    if (year < 100) year += 2000;
-    const d = new Date(year, month - 1, day);
-    return isNaN(d) ? null : d;
-  }
-  const d = new Date(raw);
-  return isNaN(d) ? null : d;
+  const day = PranaMembership.date(value);
+  if (!day) return null;
+  const [y, m, d] = day.split('-').map(Number);
+  return new Date(y, m - 1, d);
 }
 function dateFallsInWeek(value, weekStart, weekEnd) {
   const d = parseDateFlexible(value);
@@ -583,25 +643,67 @@ function reconcileMembershipSeries(weeks) {
   const sorted = [...(weeks || [])].sort((a,b) => a.week_of > b.week_of ? 1 : -1);
   sorted.forEach((week, index) => {
     if (!week?.membership) return;
-    const activeCount = Number(week.membership.active_count);
-    if (!Number.isFinite(activeCount)) return;
-    const joined = Number(week.membership.new_this_week || 0);
-    const churned = Number(week.membership.churned_this_week || 0);
-    const flowNet = joined - churned;
-    const previousActive = index > 0 ? Number(sorted[index - 1]?.membership?.active_count) : NaN;
-    const previousDate = index > 0 ? parseDateFlexible(sorted[index - 1]?.week_of) : null;
-    const currentDate = parseDateFlexible(week.week_of);
-    const isConsecutiveWeek = Boolean(previousDate && currentDate && Math.round((currentDate - previousDate) / 86400000) === 7);
-    if (Number.isFinite(previousActive) && isConsecutiveWeek) {
-      const headcountDelta = activeCount - previousActive;
-      week.membership.net_growth = headcountDelta;
-      week.membership.other_status_changes = headcountDelta - flowNet;
-    } else if (!Number.isFinite(Number(week.membership.net_growth))) {
-      week.membership.net_growth = flowNet;
-      week.membership.other_status_changes = 0;
-    }
+    PranaMembership.reconcile(week, sorted[index - 1]);
   });
   return sorted;
+}
+function renderMemberChanges(current) {
+  const membership = current.membership || {};
+  const counts = current.member_product_counts || {};
+  const signed = value => Number.isFinite(value) ? (value > 0 ? '+' : '') + value : '—';
+  const color = value => value > 0 ? 'var(--green)' : value < 0 ? 'var(--red)' : 'var(--ink-3)';
+  return `<div class="member-changes" style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow);min-width:0">
+    <div style="font-size:10px;font-weight:600;letter-spacing:0;color:var(--ink-3);text-transform:uppercase;margin-bottom:10px">Weekly Member Change</div>
+    <div style="display:grid;gap:8px">
+      ${PranaMembership.PLANS.map(plan => {
+        const count = counts[plan];
+        const change = membership.product_changes?.[plan];
+        const previous = Number.isFinite(count) && Number.isFinite(change) ? count - change : null;
+        return `<div style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;min-height:32px">
+          <div><div style="font-size:12px;color:var(--ink)">${plan}</div>
+            <div style="font-family:var(--mono);font-size:10px;color:var(--ink-3);margin-top:2px">${previous ?? '—'} → ${count ?? '—'}</div></div>
+          <div style="font-family:var(--mono);font-size:17px;font-weight:600;color:${color(change)}">${signed(change)}</div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div style="display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--border);padding-top:8px;margin-top:10px;font-size:12px">
+      <span style="color:var(--ink-2)">Total change</span><strong style="color:${color(membership.net_growth)}">${signed(membership.net_growth)}</strong>
+    </div>
+    <div style="font-size:10px;color:var(--ink-3);margin-top:6px">${membership.comparison_week ? 'vs ' + esc(membership.comparison_week) : 'Previous week unavailable'}</div>
+  </div>`;
+}
+function renderMembershipAudit(current) {
+  const m = current.membership || {};
+  const signed = value => value == null ? '—' : (value > 0 ? '+' : '') + value;
+  const counts = current.member_product_counts || {};
+  return `<section style="margin:20px 0;padding:16px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)">
+    <div style="display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap">
+      <div><h3 style="font-size:15px;margin:0">Weekly membership</h3>
+      <p style="margin:6px 0;font-size:12px;color:var(--ink-3)">${m.comparison_week ? 'Change vs ' + esc(m.comparison_week) : 'Previous week unavailable'}</p></div>
+      <button class="btn-secondary" onclick="downloadMembershipAudit()">Download CSV</button>
+    </div>
+    <div style="overflow-x:auto"><table style="width:100%;font-size:13px;border-collapse:collapse;min-width:330px">
+      <thead><tr>${['Plan','Active','Change','Rate','MRR'].map(text => `<th style="padding:10px 6px;text-align:right;border-bottom:1px solid var(--border)">${text}</th>`).join('')}</tr></thead>
+      <tbody>${PranaMembership.PLANS.map(plan => `<tr>
+        <td style="padding:12px 6px;text-align:right;white-space:nowrap">${plan}</td>
+        <td style="text-align:right">${counts[plan] ?? '—'}</td>
+        <td style="text-align:right">${signed(m.product_changes?.[plan])}</td>
+        <td style="text-align:right">${fmtC(PranaMembership.RATES[plan])}</td>
+        <td style="text-align:right">${counts[plan] == null ? '—' : fmtC(counts[plan] * PranaMembership.RATES[plan])}</td>
+      </tr>`).join('')}
+      <tr style="border-top:1px solid var(--border);font-weight:600"><td style="padding:12px 6px;text-align:right">Total</td><td style="text-align:right">${m.active_count ?? '—'}</td><td style="text-align:right">${signed(m.net_growth)}</td><td></td><td style="text-align:right">${fmtC(current.revenue?.mrr)}</td></tr>
+      </tbody></table></div>
+  </section>`;
+}
+function downloadMembershipAudit() {
+  const current = state.dashData?.current;
+  if (!current) return;
+  const m = current.membership || {};
+  const rows = PranaMembership.PLANS.map(plan => ({ Week: current.week_of, Plan: plan,
+    Active: current.member_product_counts?.[plan] ?? '', Change: m.product_changes?.[plan] ?? '',
+    'Monthly Rate': PranaMembership.RATES[plan], MRR: m.mrr_by_product?.[plan] ?? '' }));
+  rows.push({ Week: current.week_of, Plan: 'Total', Active: m.active_count, Change: m.net_growth ?? '', 'Monthly Rate': '', MRR: current.revenue?.mrr });
+  downloadCSV(rows, 'active-members-' + current.week_of + '.csv');
 }
 function renderChatMessage(msg, messageIndex) {
   if (msg.role === 'user') {
@@ -824,7 +926,7 @@ function metricCard(label, value, sub, accentColor) {
 function downloadCSV(rows, filename) {
   if (!rows || !rows.length) return;
   const headers = Object.keys(rows[0]);
-  const csv = [headers.join(','), ...rows.map(r => headers.map(h => '"' + (r[h]||'').toString().replace(/"/g,'""') + '"').join(','))].join('\n');
+  const csv = [headers.join(','), ...rows.map(r => headers.map(h => '"' + (r[h] ?? '').toString().replace(/"/g,'""') + '"').join(','))].join('\n');
   const a = document.createElement('a');
   a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
   a.download = filename;
@@ -845,14 +947,14 @@ function renderDashboard() {
   const tab    = state.tab       || 'overview';
   const productCounts = c.member_product_counts || {};
   const hasProductCounts = Object.keys(productCounts).length > 0;
-  const productCount = (label, key) => productCounts[label] ?? productCounts[key] ?? 0;
-  const founderCount = productCount('Founder', 'founder') || (!hasProductCounts ? (m.active_count || 0) : 0);
+  const productCount = (label, key) => productCounts[label] ?? productCounts[key] ?? null;
+  const founderCount = productCount('Founder', 'founder');
   const pranaCount = productCount('Prana', 'prana');
   const pranaPlusCount = productCount('Prana Plus', 'prana_plus');
   const unclassifiedCount = Math.max((m.active_count || 0) - founderCount - pranaCount - pranaPlusCount, 0);
   const productSplitSub = hasProductCounts
-    ? `${founderCount} Founder · ${pranaCount} Prana · ${pranaPlusCount} Prana Plus${unclassifiedCount ? ` · ${unclassifiedCount} unclassified` : ''}`
-    : `${m.active_count || 0} Founder · legacy week`;
+    ? `${founderCount ?? '—'} Founder · ${pranaCount ?? '—'} Prana · ${pranaPlusCount ?? '—'} Prana Plus${unclassifiedCount ? ` · ${unclassifiedCount} unclassified` : ''}`
+    : 'Saved total · plan breakdown unavailable';
 
   const newFounders   = c.new_founder_members || [];
   const failed        = c.failed_payments || [];
@@ -863,7 +965,7 @@ function renderDashboard() {
   // Prevents fake regression signals during the methodology transition week.
   const currentCorrected  = c.baseline_corrected === true;
   const previousCorrected = p?.baseline_corrected === true;
-  const canCompareWoW = !p ? false : (!currentCorrected || previousCorrected);
+  const canCompareWoW = Boolean(p && m.comparison_status === 'consecutive_snapshots');
   const wow = (curr, prev, isC) => {
     if (!canCompareWoW || prev == null) return '';
     const diff = curr - prev;
@@ -874,21 +976,10 @@ function renderDashboard() {
     return `<span style="font-size:11px;color:${color};font-weight:500;margin-left:6px">${sign}${val} vs last week</span>`;
   };
 
-  const signed = (value) => (value > 0 ? '+' : '') + value;
-  const memberMovementSub = () => {
-    const parts = [
-      (m.new_this_week || 0) + ' joined',
-      (m.churned_this_week || 0) + ' churned'
-    ];
-    const other = m.other_status_changes || 0;
-    if (other) parts.push(signed(other) + ' status changes');
-    return parts.join(' · ');
-  };
-
   const pulse = (label, value, sub, color, wowHtml) => `
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow)">
       <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:8px">${label}</div>
-      <div style="font-family:var(--display);font-size:28px;color:${color||'var(--ink)'};line-height:1.1">${value}</div>
+      <div style="font-family:var(--display);font-size:28px;color:${color||'var(--ink)'};line-height:1.1">${detailMetric(label, value)}</div>
       <div style="font-size:11px;color:var(--ink-3);margin-top:6px">${sub}${wowHtml||''}</div>
     </div>`;
   const mixRows = [
@@ -901,19 +992,19 @@ function renderDashboard() {
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:18px 20px;margin-bottom:20px;box-shadow:var(--shadow)">
       <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:14px">
         <div style="font-size:10px;font-weight:600;letter-spacing:0.12em;color:var(--ink-3);text-transform:uppercase">Membership Breakdown</div>
-        <div style="font-size:12px;color:var(--ink-3)">${hasProductCounts ? 'Current upload' : 'Legacy week fallback'}</div>
+        <div style="font-size:12px;color:var(--ink-3)">${hasProductCounts ? 'Saved plan counts' : 'Plan breakdown unavailable'}</div>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px">
         ${mixRows.map(row => `
           <div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
               <span style="font-size:13px;font-weight:600;color:var(--ink)">${row.label}</span>
-              <span style="font-family:var(--mono);font-size:13px;color:var(--ink)">${row.count}</span>
+              <span style="font-family:var(--mono);font-size:13px;color:var(--ink)">${row.count ?? '—'}</span>
             </div>
             <div style="height:6px;background:var(--border);border-radius:3px;overflow:hidden;margin-bottom:6px">
               <div style="height:100%;width:${Math.round(row.count/maxMixCount*100)}%;background:var(--green);border-radius:3px"></div>
             </div>
-            <div style="font-size:11px;color:var(--ink-3)">${fmtC(row.count * row.price)}/mo · ${fmtC(row.price)} each</div>
+            <div style="font-size:11px;color:var(--ink-3)">${row.count == null ? 'Unavailable' : fmtC(row.count * row.price) + '/mo'} · ${fmtC(row.price)} each</div>
           </div>
         `).join('')}
       </div>
@@ -953,12 +1044,12 @@ function renderDashboard() {
 
   // ─── FIX C: Methodology transition note (one-time, this week only) ──
   // Suppressed once previous week is also corrected.
-  const baselineNote = (currentCorrected && p && !previousCorrected) ? `
+  const baselineNote = (currentCorrected && p && !previousCorrected && !canCompareWoW) ? `
     <div class="recon-banner" style="background:var(--green-light);border-color:var(--green)">
       <div class="recon-banner-icon" style="background:var(--green)">✓</div>
       <div>
-        <div class="recon-banner-title" style="color:var(--green)">Methodology baseline reset this week</div>
-        <div class="recon-banner-text">Active member count is now sourced from Founder, Prana, and Prana Plus rows. Last week's saved figure used the older method, so "vs last week" comparisons are hidden for this week only. Comparisons return automatically next week.</div>
+        <div class="recon-banner-title" style="color:var(--green)">Weekly comparison unavailable</div>
+        <div class="recon-banner-text">Complete plan counts for two consecutive weeks are needed. Saved historical totals are preserved.</div>
       </div>
     </div>` : '';
 
@@ -968,13 +1059,14 @@ function renderDashboard() {
     ${reconBanner}
     <div class="g3" style="margin-bottom:20px">
       ${pulse('MRR', fmtC(r.mrr), (m.active_count||0) + ' members · avg $' + avgMemberPrice, 'var(--green)', wow(r.mrr, p?.revenue?.mrr, true))}
-      ${pulse('Active Members', m.active_count||'—', productSplitSub, 'var(--ink)', wow(m.active_count, p?.membership?.active_count, false))}
-      ${pulse('Net Growth', signed(m.net_growth||0), memberMovementSub(), (m.net_growth||0)>0?'var(--green)':(m.net_growth||0)<0?'var(--red)':'var(--ink)')}
+      ${pulse('Active Members', m.active_count ?? '—', productSplitSub, 'var(--ink)', wow(m.active_count, p?.membership?.active_count, false))}
+      ${renderMemberChanges(c)}
       ${pulse('Member Health', hs.green||0, '<span style="color:var(--amber)">●'+(hs.amber||0)+' at risk</span> &nbsp;<span style="color:var(--red)">●'+(hs.red||0)+' urgent</span>', 'var(--green)')}
       ${pulse('Avg Visits / Member', (c.avg_founder_visits||0)+'/wk', 'Target: 3+ per week', (c.avg_founder_visits||0)>=3?'var(--green)':(c.avg_founder_visits||0)>=2?'var(--amber)':'var(--red)')}
       ${pulse('Forecasted ARR', fmtC((r.mrr||0)*12), 'MRR × 12 months', 'var(--green)')}
     </div>
-    ${membershipMixCard}
+    ${renderMembershipAudit(c)}
+    ${c.retention_audit?.unknown || c.retention_audit?.missing_join_dates ? `<div style="padding:12px 0;font-size:13px;color:var(--amber)">Retention data needed: ${c.retention_audit.unknown||0} members awaiting attendance evidence; ${c.retention_audit.missing_join_dates||0} missing join dates. Upload 14_visit_history.csv (all clients, last 90 days) and 15_member_directory.csv. Unresolved visit-history records are held out of the retention outreach download.</div>` : ''}
 
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:16px 20px;margin-bottom:24px;box-shadow:var(--shadow)">
       <div style="display:flex;justify-content:space-between;margin-bottom:8px">
@@ -987,7 +1079,7 @@ function renderDashboard() {
     </div>
 
     <div style="background:var(--ink);border-radius:var(--radius-lg);padding:20px;margin-bottom:12px">
-      <div style="font-size:10px;font-weight:600;letter-spacing:0.14em;color:rgba(255,255,255,0.35);text-transform:uppercase;margin-bottom:10px">CEO BRIEFING · WEEK OF ${c.week_of||''}</div>
+      <div style="font-size:10px;font-weight:600;letter-spacing:0.14em;color:rgba(255,255,255,0.35);text-transform:uppercase;margin-bottom:10px">SAVED CEO BRIEFING · WEEK OF ${c.week_of||''}</div>
       <div style="font-family:var(--display);font-size:20px;color:#fff;line-height:1.5;margin-bottom:12px" class="intel-headline">${intel.headline||'—'}</div>
       ${intel.insight ? `<div style="font-size:14px;color:rgba(255,255,255,0.8);line-height:1.7;border-top:1px solid rgba(255,255,255,0.1);padding-top:12px">${intel.insight}</div>` : ''}
     </div>
@@ -1021,15 +1113,14 @@ function renderDashboard() {
 
   // ─── TAB: MEMBERS ────────────────────────────────────────────────
   const tabMembers = `
-    ${membershipMixCard}
     <div class="g4" style="margin-bottom:16px">
-      ${pulse('Active Members', m.active_count||'—', productSplitSub, 'var(--ink)')}
-      ${pulse('Founder', founderCount, '$200/mo', 'var(--green)')}
-      ${pulse('Prana', pranaCount, '$249/mo', 'var(--green)')}
-      ${pulse('Prana Plus', pranaPlusCount, '$379/mo', 'var(--green)')}
-      ${pulse('New This Week', m.new_this_week||0, 'Joined as active members', 'var(--green)')}
-      ${pulse('Churned', m.churned_this_week||0, fmtPct(m.churn_rate_pct)+' churn rate', (m.churned_this_week||0)>0?'var(--red)':'var(--ink)')}
+      ${pulse('Active Members', m.active_count ?? '—', productSplitSub, 'var(--ink)')}
+      ${pulse('Founder', founderCount ?? '—', '$200/mo', 'var(--green)')}
+      ${pulse('Prana', pranaCount ?? '—', '$249/mo', 'var(--green)')}
+      ${pulse('Prana Plus', pranaPlusCount ?? '—', '$379/mo', 'var(--green)')}
     </div>
+
+    ${renderMembershipAudit(c)}
 
     ${renderHealthSummary(c)}
 
@@ -1045,42 +1136,64 @@ function renderDashboard() {
     ${renderDorianList(dorian, newFounders)}`;
 
   // ─── TAB: REVENUE ────────────────────────────────────────────────
-  const totalWeekly = (r.total_weekly || ((r.mrr||0) + (r.pack_and_class||0)));
-  const revPerMember = (m.active_count||0) > 0 ? Math.round(totalWeekly / m.active_count) : 0;
+  const monthlyRevenue = monthlyRevenueSummary(c, state.allWeeksData);
+  const revPerMember = (m.active_count||0) > 0 ? Math.round((r.mrr||0) / m.active_count) : 0;
+  const monthLabel = monthlyRevenue.month ? new Date(monthlyRevenue.month + '-01T00:00:00Z').toLocaleDateString(undefined,{month:'long',year:'numeric',timeZone:'UTC'}) : 'Current month';
+  const lastWeekEnd = monthlyRevenue.weeks.length ? new Date(monthlyRevenue.weeks.at(-1).week_of + 'T00:00:00Z') : null;
+  if (lastWeekEnd) lastWeekEnd.setUTCDate(lastWeekEnd.getUTCDate() + 6);
+  const monthCoverage = monthlyRevenue.weeks.length + ' uploaded reporting week' + (monthlyRevenue.weeks.length===1?'':'s') + (lastWeekEnd ? ' through ' + lastWeekEnd.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'}) : '');
+  const breakdown = r.automation_breakdown || null;
+  const previousBreakdown = p?.revenue?.automation_breakdown || null;
+  const revenueDelta = (value, previousValue) => {
+    if (!canCompareWoW || !Number.isFinite(value) || !Number.isFinite(previousValue)) return '<span style="color:var(--ink-3)">Previous breakdown unavailable</span>';
+    const delta = Math.round((value - previousValue) * 100) / 100;
+    const color = delta > 0 ? 'var(--green)' : delta < 0 ? 'var(--red)' : 'var(--ink-3)';
+    return '<span style="color:' + color + '">' + (delta > 0 ? '+' : delta < 0 ? '−' : '') + fmtRevenue(Math.abs(delta)) + ' vs last week</span>';
+  };
+  const automationRows = [
+    ['fees','Fees','No-show and late-cancel fees'],
+    ['single_sessions','Single Sessions','Yoga, dance and reformer drop-ins'],
+    ['packs','Packs','Yoga and reformer class packs'],
+    ['other','Other Revenue','All other non-membership sale items'],
+  ];
 
   const tabRevenue = `
     <div class="g2" style="margin-bottom:16px">
-      ${pulse('MRR', fmtC(r.mrr), (m.active_count||0) + ' active members · avg $' + avgMemberPrice, 'var(--green)', wow(r.mrr, p?.revenue?.mrr, true))}
+      ${pulse(monthLabel + ' Total Revenue', fmtRevenue(monthlyRevenue.total), 'Monthly member revenue + automation revenue to date · ' + monthCoverage, 'var(--ink)')}
+      ${pulse('Monthly Member Revenue', fmtRevenue(monthlyRevenue.member), (m.active_count||0) + ' active members · current MRR', 'var(--green)', wow(r.mrr, p?.revenue?.mrr, true))}
+      ${pulse('Monthly MindBody Automation Revenue', fmtRevenue(monthlyRevenue.automation), monthCoverage, 'var(--ink)')}
+      ${pulse('This Week: MindBody Automation', fmtRevenue(r.pack_and_class), 'Fees + single sessions + packs + other revenue', 'var(--ink)', wow(r.pack_and_class, p?.revenue?.pack_and_class, true))}
       ${pulse('Forecasted ARR', fmtC((r.mrr||0)*12), 'MRR × 12 months', 'var(--green)')}
-      ${pulse('Revenue / Member', fmtC(revPerMember), 'Total weekly revenue ÷ ' + (m.active_count||0) + ' members', 'var(--ink)')}
-      ${pulse('Weekly Sales', fmtC(totalWeekly), 'MRR contribution + non-autopay this week', 'var(--ink)')}
+      ${pulse('Member Revenue / Member', fmtC(revPerMember), 'Monthly member revenue ÷ ' + (m.active_count||0) + ' members', 'var(--ink)')}
     </div>
 
     <div class="g2">
       <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow)">
-        <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:16px">MRR Stability</div>
+        <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:16px">Member Revenue Share</div>
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">
           <span style="font-size:13px;color:var(--ink-2)">MRR as % of total revenue</span>
-          <span style="font-family:var(--mono);font-size:16px;font-weight:600;color:${(r.mrr_pct||0)>=70?'var(--green)':'var(--amber)'}">${r.mrr_pct||0}%</span>
+          <span style="font-family:var(--mono);font-size:16px;font-weight:600;color:var(--ink)">${monthlyRevenue.total > 0 ? Math.round(monthlyRevenue.member/monthlyRevenue.total*100) : 0}%</span>
         </div>
         <div style="height:6px;background:var(--border);border-radius:3px;overflow:hidden;margin-bottom:10px">
-          <div style="height:100%;background:${(r.mrr_pct||0)>=70?'var(--green)':'var(--amber)'};border-radius:3px;width:${Math.min(r.mrr_pct||0,100)}%"></div>
+          <div style="height:100%;background:var(--green);border-radius:3px;width:${monthlyRevenue.total > 0 ? Math.min(Math.round(monthlyRevenue.member/monthlyRevenue.total*100),100) : 0}%"></div>
         </div>
-        <div style="font-size:12px;color:${(r.mrr_pct||0)>=70?'var(--green)':'var(--amber)'}">
-          ${(r.mrr_pct||0)>=70?'✓ Above 70% target — recurring revenue is healthy':'Below 70% target — grow active members to stabilise'}
-        </div>
+        <div style="font-size:12px;color:var(--ink-3)">Member revenue share of ${monthLabel.toLowerCase()} revenue to date</div>
       </div>
-      <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow)">
-        <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:16px">Pack & Class Sales</div>
-        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">
-          <span style="font-size:13px;color:var(--ink-2)">Non-autopay this week</span>
-          <span style="font-family:var(--mono);font-size:16px;font-weight:600;color:var(--ink)">${fmtC(r.pack_and_class||0)}</span>
-        </div>
-        <div style="font-size:11px;color:var(--ink-3);margin-bottom:8px">Drop-ins, packs, late cancel & no-show fees. Excludes Founder, Prana, and Prana Plus membership purchases.</div>
-        <div style="background:var(--amber-light);border-radius:6px;padding:10px 12px;font-size:12px;color:var(--amber);margin-top:8px">
-          ↑ Pack & class buyers are membership prospects — each is a warm conversion opportunity
-        </div>
+    </div>
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:22px;box-shadow:var(--shadow);margin-top:16px">
+      <div style="display:flex;justify-content:space-between;gap:12px;align-items:baseline;flex-wrap:wrap;margin-bottom:14px">
+        <div><div style="font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase">Latest Week: MindBody Automation Revenue</div>
+        <div style="font-size:11px;color:var(--ink-3);margin-top:5px">Excludes Founder, Prana, and Prana Plus membership purchases.</div></div>
+        <strong style="font-family:var(--mono);font-size:20px">${fmtRevenue(r.pack_and_class)}</strong>
       </div>
+      ${breakdown ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:10px">
+        ${automationRows.map(([key,label,description]) => `<div style="border:1px solid var(--border);border-radius:var(--radius);padding:14px;min-width:0">
+          <div style="font-size:12px;font-weight:600;color:var(--ink)">${label}</div>
+          <div style="font-family:var(--mono);font-size:20px;margin:7px 0 5px">${fmtRevenue(breakdown[key])}</div>
+          <div style="font-size:10px;color:var(--ink-3);line-height:1.4">${description}</div>
+          <div style="font-size:10px;margin-top:8px">${revenueDelta(breakdown[key], previousBreakdown?.[key])}</div>
+        </div>`).join('')}
+      </div>` : `<div style="padding:18px 0;color:var(--ink-3);font-size:12px">Category breakdown unavailable for this saved week. Its recorded total remains unchanged.</div>`}
     </div>`;
 
   // ─── TAB: CLASSES ────────────────────────────────────────────────
@@ -1154,7 +1267,7 @@ function renderDashboard() {
   const classInsightsBlock = insightRows.length ? `
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;margin-bottom:16px;box-shadow:var(--shadow)">
       <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:6px">Class Decisions This Week</div>
-      <div style="font-size:11px;color:var(--ink-3);margin-bottom:14px">${totalSessions} sessions · ${totalVisits.toLocaleString()} total check-ins · ${avgPerSession} avg per session</div>
+      <div style="font-size:11px;color:var(--ink-3);margin-bottom:14px">${totalSessions} sessions · ${totalVisits.toLocaleString()} total check-ins · ${avgPerSession} avg per session${Number.isFinite(a.avg_fill_rate_pct) ? ` · ${fmtPct(a.avg_fill_rate_pct)} attendance capacity` : ''}</div>
       <div style="display:flex;flex-direction:column;gap:12px">
         ${insightRows.map(row => `
           <div style="display:flex;gap:14px;align-items:flex-start;padding:14px;background:${row.bg};border-radius:var(--radius);border-left:3px solid ${row.color}">
@@ -1213,9 +1326,9 @@ function renderDashboard() {
     ${scheduleBlock}
     ${classInsightsBlock}
     <div class="g4" style="margin-bottom:16px">
-      ${pulse('Total Check-ins', totalVisits.toLocaleString(), totalSessions + ' sessions · ' + avgPerSession + ' avg/session', 'var(--ink)')}
+      ${pulse('Total Check-ins', totalVisits.toLocaleString(), totalSessions + ' sessions · ' + avgPerSession + ' avg/session' + (Number.isFinite(a.avg_fill_rate_pct) ? ' · ' + fmtPct(a.avg_fill_rate_pct) + ' capacity' : ''), 'var(--ink)')}
       ${pulse('Member Visits', memberVisits, (c.avg_founder_visits||0)+' avg / member', (c.avg_founder_visits||0)>=3?'var(--green)':(c.avg_founder_visits||0)>=2?'var(--amber)':'var(--red)')}
-      ${pulse('Late Cancels', fmtPct(a.no_show_rate_pct||0), 'Of all bookings', (a.no_show_rate_pct||0)>10?'var(--amber)':'var(--ink)')}
+      ${pulse('No-Shows + Late Cancels', fmtPct(a.no_show_rate_pct||0), 'Of resolved bookings', (a.no_show_rate_pct||0)>10?'var(--amber)':'var(--ink)')}
       ${pulse('First-Time Visitors', c.first_time_visitors||0, 'Acquisition pipeline', 'var(--green)')}
     </div>
 
@@ -1230,6 +1343,7 @@ function renderDashboard() {
               (cl.top_instructor ? '<span style="font-size:11px;color:var(--ink-3);font-weight:400"> · ' + cl.top_instructor + '</span>' : '') +
             '</div>' +
             '<div style="font-size:12px;color:var(--ink-3);white-space:nowrap;margin-left:8px">' + cl.visits + ' visits · ' + cl.avg_per_session + '/session' +
+              (Number.isFinite(cl.fill_rate_pct) ? ' · ' + fmtPct(cl.fill_rate_pct) + ' full' : '') +
               ((cl.member_visits ?? cl.founder_visits) > 0 && isMemberClass ? ' · <span style=\"color:var(--green)\">' + (cl.member_pct ?? cl.founder_pct) + '% Members</span>' : '') +
             '</div>' +
           '</div>' +
@@ -1288,6 +1402,30 @@ function renderDashboard() {
 
   const tabContent = {overview:tabOverview, members:tabMembers, revenue:tabRevenue, classes:tabClasses, trends:renderTrends(), chat:renderDataChat()}[tab] || tabOverview;
 
+  const latestApiPreview = c.api_preview?.membership?.applied === true;
+  const apiRevenueApplied = c.api_preview?.sales?.applied === true;
+  const apiClassesApplied = c.api_preview?.classes?.applied === true;
+  const apiRetentionApplied = c.api_preview?.retention?.applied === true;
+  const apiOnboardingApplied = c.api_preview?.retention?.onboardingApplied === true;
+  const apiPreviewBanner = API_DASHBOARD_MODE ? `
+    <div style="margin:0 0 14px;padding:13px 15px;border:1px solid var(--border);border-left:3px solid var(--green);border-radius:var(--radius);background:var(--surface);display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap">
+      <div>
+        <div style="font-size:11px;font-weight:700;color:var(--green);text-transform:uppercase">${latestApiPreview ? (apiRetentionApplied ? 'API replica · membership + revenue + classes + retention' : apiClassesApplied ? 'API replica · membership + revenue + classes' : apiRevenueApplied ? 'API replica · membership + revenue parity' : 'API replica · hybrid parity') : 'Saved historical snapshot'}</div>
+        <div style="font-size:12px;color:var(--ink-2);margin-top:4px">${latestApiPreview
+          ? (apiRetentionApplied
+            ? `Membership, weekly revenue, class performance, retention outreach and current declined-payment status are API-backed. ${apiOnboardingApplied ? 'New-member onboarding is API-backed too. ' : 'Onboarding remains from the saved CSV week. '}Historical charge-event details and remaining briefing fields stay saved until qualified.`
+            : apiClassesApplied
+            ? 'Membership, weekly revenue and class performance are API-backed. Onboarding, outreach, payments and briefing fields remain from the saved CSV week until each mapping is qualified.'
+            : apiRevenueApplied
+            ? 'Membership and weekly revenue are API-backed. Class, onboarding, outreach and briefing fields remain from the saved CSV week until each mapping is qualified.'
+            : 'Membership is API-backed. Revenue, class, onboarding, outreach and briefing fields remain from the saved CSV week until each mapping is qualified.')
+          : 'This earlier week is the original CSV-backed record. Current API membership evidence is never applied retroactively.'}</div>
+      </div>
+      <div style="font-family:var(--mono);font-size:11px;color:var(--ink-3);white-space:nowrap">${latestApiPreview
+        ? c.api_preview.membership.candidateTotal + ' candidates · ' + (apiRetentionApplied ? c.api_preview.retention.healthSummary.red + ' verified urgent' : apiClassesApplied ? c.api_preview.classes.totalVisits + ' API visits' : apiRevenueApplied ? fmtRevenue(c.api_preview.sales.total) + ' API revenue' : c.api_preview.membership.sourceReportedActive + ' source active')
+        : 'Historical record unchanged'}</div>
+    </div>` : '';
+
   return `
   <div style="max-width:1100px;margin:0 auto;padding:24px 16px 0" class="fu">
     <div class="dash-header-wrap">
@@ -1295,7 +1433,8 @@ function renderDashboard() {
         <div class="logo">P</div>
         <div>
           <div class="brand-name">Prana Wellness Club</div>
-          <div class="brand-sub">Week of ${c.week_of||''}</div>
+          <div class="brand-sub">Last uploaded ${esc(formatDashboardDate(c.uploaded_at))}</div>
+          <div class="brand-sub" style="margin-top:3px;letter-spacing:0.04em;text-transform:none">Reporting week: ${esc(formatReportingWeek(c.week_of))}</div>
         </div>
       </div>
       <div class="dash-header-actions">
@@ -1303,10 +1442,13 @@ function renderDashboard() {
           <select class="week-select" onchange="switchWeek(this.value)">
             ${state.weeks.map(w=>`<option value="${w.week_of}" ${w.week_of===state.selectedWeek?'selected':''}>${w.week_of}</option>`).join('')}
           </select>`:''}
-        <button class="btn-secondary" onclick="showUpload()">↑ Upload</button>
+        <a class="btn-secondary" href="https://prana-studio-planner.vercel.app/" style="text-decoration:none">Studio Planner ↗</a>
+        ${API_DASHBOARD_MODE ? '<span class="btn-secondary" style="cursor:default">API Preview</span>' : '<button class="btn-secondary" onclick="showUpload()">↑ Upload</button>'}
       </div>
     </div>
 
+    ${apiPreviewBanner}
+    ${renderFreshness(c, state.weeks)}
     ${tabNav}
     <div style="padding-bottom:8px">${tabContent}</div>
   </div>
@@ -1324,7 +1466,7 @@ function renderDataChat() {
     'What needs CEO attention this week?',
     'Chart active membership across all history',
     'Graph MRR and weekly sales over time',
-    'Bar chart new members vs churn by week'
+    'Bar chart weekly changes by membership plan'
   ];
 
   const intro = messages.length ? '' : `
@@ -1359,7 +1501,7 @@ function renderDataChat() {
         <div class="chat-stat"><span>Week</span><span>${esc(c.week_of || '—')}</span></div>
         <div class="chat-stat"><span>MRR</span><span>${fmtC(r.mrr || 0)}</span></div>
         <div class="chat-stat"><span>Active Members</span><span>${m.active_count || 0}</span></div>
-        <div class="chat-stat"><span>Net Growth</span><span>${(m.net_growth || 0) > 0 ? '+' : ''}${m.net_growth || 0}</span></div>
+        <div class="chat-stat"><span>Net Active Change</span><span>${m.net_growth == null ? '—' : ((m.net_growth > 0 ? '+' : '') + m.net_growth)}</span></div>
         <div class="chat-stat"><span>At Risk / Urgent</span><span>${hs.amber || 0} / ${hs.red || 0}</span></div>
         <div class="chat-stat"><span>Schedule Rows</span><span>${(c.class_schedule || []).length || '—'}</span></div>
         <div class="chat-stat"><span>History Loaded</span><span>${state.allWeeksData.length} / ${state.weeks.length || state.allWeeksData.length} weeks</span></div>
@@ -1399,15 +1541,15 @@ function compactChatHistoryWeek(week) {
       mrr: week.revenue?.mrr,
       total_weekly: week.revenue?.total_weekly,
       pack_and_class: week.revenue?.pack_and_class,
+      automation_breakdown: week.revenue?.automation_breakdown || null,
       mrr_pct: week.revenue?.mrr_pct,
       revenue_per_member: week.revenue?.revenue_per_member,
     },
     membership: {
       active_count: week.membership?.active_count,
-      new_this_week: week.membership?.new_this_week,
-      churned_this_week: week.membership?.churned_this_week,
       net_growth: week.membership?.net_growth,
-      churn_rate_pct: week.membership?.churn_rate_pct,
+      product_changes: week.membership?.product_changes,
+      mrr_change: week.membership?.mrr_change,
       failed_payment_count: week.membership?.failed_payment_count,
     },
     health_summary: week.health_summary || {},
@@ -1535,6 +1677,7 @@ function renderPaymentIssuesCard(failed) {
     </div>`;
   }
 
+  const apiPaymentIssues = state.dashData?.current?.api_preview?.retention?.paymentIssuesApplied === true;
   const arrAtRisk = failed.reduce((s,p) => {
     const amount = parseMoney(p.monthly_amount || p.amount);
     const productPrice = memberProductPrice(memberProductFromText(p.membership || p.item || p.card || ''));
@@ -1546,7 +1689,7 @@ function renderPaymentIssuesCard(failed) {
     <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;flex-wrap:wrap;gap:8px">
       <div>
         <div style="font-size:10px;font-weight:600;letter-spacing:0.12em;color:var(--red);text-transform:uppercase;margin-bottom:4px">⚠ Payment Issues — Action Required</div>
-        <div style="font-size:13px;color:var(--ink-2)">${failed.length} active member${failed.length>1?'s':''} with failed autopay this week · <strong style="color:var(--red)">${fmtC(arrAtRisk)} ARR at risk</strong></div>
+        <div style="font-size:13px;color:var(--ink-2)">${failed.length} member${failed.length>1?'s':''} with ${apiPaymentIssues ? 'a current Mindbody declined-payment status' : 'failed autopay this week'} · <strong style="color:var(--red)">${fmtC(arrAtRisk)} ARR at risk</strong></div>
       </div>
       <button class="btn-secondary" onclick="handlePaymentIssuesDownload()" style="border-color:var(--red);color:var(--red)">⬇ Export</button>
     </div>
@@ -1788,7 +1931,7 @@ function buildClassPerformanceExportData(current) {
     totalVisits,
     avgPerSession,
     memberVisits,
-    lateCancelRate: attendance.no_show_rate_pct || 0,
+    missedBookingRate: attendance.no_show_rate_pct || 0,
     firstTimeVisitors: current.first_time_visitors || 0,
     classes,
     instructors,
@@ -1862,7 +2005,7 @@ function handleClassPerformanceExport() {
     ${metricTile('Total Check-ins', data.totalVisits.toLocaleString(), data.totalSessions + ' sessions')}
     ${metricTile('Avg / Session', data.avgPerSession, 'studio benchmark')}
     ${metricTile('Member Visits', data.memberVisits, 'tracked member check-ins')}
-    ${metricTile('First-Time Visitors', data.firstTimeVisitors, fmtPct(data.lateCancelRate) + ' late cancel rate')}
+    ${metricTile('First-Time Visitors', data.firstTimeVisitors, fmtPct(data.missedBookingRate) + ' missed booking rate')}
   </div>
   <div class="section">
     <div class="section-title">Coordinator Actions This Week</div>
@@ -1970,10 +2113,13 @@ async function processRawFiles(rawFiles) {
       continue;
     }
     try {
-      const rows = await new Promise((res, rej) =>
-        Papa.parse(file, {header:true, skipEmptyLines:true, complete:r=>res(r.data), error:rej})
+      const parsed = await new Promise((res, rej) =>
+        Papa.parse(file, {header:true, skipEmptyLines:true, complete:res, error:rej})
       );
-      state.fileMap[key] = {status:'ok', rows, filename:file.name};
+      if (['03_members_active', '04_members_cancelled', '07_retention_management','14_visit_history','15_member_directory'].includes(key) && parsed.errors.length) {
+        throw new Error('Membership CSV could not be parsed reliably');
+      }
+      state.fileMap[key] = {status:'ok', rows:parsed.data, headers:parsed.meta.fields, filename:file.name};
     } catch {
       state.fileMap[key] = {status:'error', rows:[], filename:file.name};
     }
@@ -2004,6 +2150,12 @@ function resolveUploadKey(rawKey) {
 function aggregateData() {
   const fm  = state.fileMap;
   const get = key => fm[key]?.rows ?? [];
+  for (const key of ['03_members_active']) {
+    const headers = (fm[key]?.headers || Object.keys(get(key)[0] || {})).map(header => String(header).trim().toLowerCase());
+    if (!headers.some(header => /^(membership( type| tier| name| option| program)?|pricing option|plan( name)?|product( name)?|contract name)$/.test(header))) {
+      throw new Error(key + ': missing membership-plan column. Nothing has been saved.');
+    }
+  }
 
   function toNum(v) {
     if (!v) return 0;
@@ -2036,10 +2188,6 @@ function aggregateData() {
   }
   function looksLikeClientId(value) {
     return /^\d+(?:\.\d+e\+\d+)?$/i.test(String(value || '').trim());
-  }
-  function isSafeMemberId(value) {
-    const id = String(value || '').trim();
-    return Boolean(id && !/[eE]\+/.test(id));
   }
   function hasSwappedActiveNameColumns(row) {
     return looksLikeClientId(row['First name']) && !looksLikeClientId(row['ID']) && Boolean(row['Last name']);
@@ -2082,12 +2230,6 @@ function aggregateData() {
     const product = MEMBER_PRODUCTS.find(p => p.aliases.some(alias => productAliasMatches(text, alias)));
     return product ? product.key : null;
   }
-  function isActiveMemberRow(row, assumeActive) {
-    const product = memberProduct(row);
-    if (!product && !(assumeActive && !rowHasMembershipField(row))) return false;
-    const status = normText(firstValue(row, ['Status','Member Status','Subscription Status']));
-    return assumeActive || !status || ['active','current','paid','enabled'].includes(status);
-  }
   function memberMonthlyAmount(row) {
     const monthlyAmount = toNum(firstValue(row, [
       'Monthly Amount','Monthly Price','Membership Price','Autopay Amount','AutoPay Amount',
@@ -2095,77 +2237,32 @@ function aggregateData() {
     ]));
     return monthlyAmount > 0 ? monthlyAmount : memberProductPrice(memberProduct(row));
   }
-  function rowHasMembershipField(row) {
-    return Boolean(firstValue(row, [
-      'Membership Type','Membership','Membership tier','Membership Tier','Pricing Option',
-      'Membership Name','Membership Option','Membership Program','Contract Name',
-      'Plan','Plan Name','Product','Product Name','Subscription','Subscription Plan',
-      'Item','Item name','Item Name','Service','Service Name'
-    ]));
-  }
-  function isMemberProductRow(row) {
-    return Boolean(memberProduct(row)) || !rowHasMembershipField(row);
-  }
-  function memberKeys(row) {
-    const keys = [];
-    const email = normText(firstValue(row, ['Email','Email Address','Email Address ']));
-    if (email) keys.push('email:' + email);
-    const id = memberIdValue(row);
-    if (isSafeMemberId(id)) keys.push('id:' + id);
-    const name = normText(rowName(row));
-    if (name) keys.push('name:' + name);
-    const phone = normText(firstValue(row, ['Mobile phone','Mobile Phone','Phone','Home phone','Home Phone']));
-    if (phone) keys.push('phone:' + phone);
-    return keys;
-  }
-  function mergeMemberSources(primaryRows, secondaryRows, primaryAssumeActive = false, secondaryAssumeActive = true) {
-    const seen = new Set();
-    const rows = [];
-    const rowByKey = {};
-    const mergeMissingFields = (target, source) => {
-      Object.keys(source || {}).forEach(key => {
-        if (target[key] == null || String(target[key]).trim() === '') target[key] = source[key];
-      });
-    };
-    const addRow = (row, assumeActive) => {
-      if (!isActiveMemberRow(row, assumeActive)) return;
-      const keys = memberKeys(row);
-      const existingKey = keys.find(key => rowByKey[key]);
-      if (existingKey) {
-        mergeMissingFields(rowByKey[existingKey], row);
-        keys.forEach(key => {
-          seen.add(key);
-          rowByKey[key] = rowByKey[existingKey];
-        });
-        return;
-      }
-      const copy = {...row};
-      rows.push(copy);
-      keys.forEach(key => {
-        seen.add(key);
-        rowByKey[key] = copy;
-      });
-    };
-    (primaryRows || []).forEach(row => addRow(row, primaryAssumeActive));
-    (secondaryRows || []).forEach(row => addRow(row, secondaryAssumeActive));
-    return rows;
-  }
   function normaliseScheduleRows(rows) {
     const dayOrder = {monday:1,tuesday:2,wednesday:3,thursday:4,friday:5,saturday:6,sunday:7};
     return (rows || []).map(r => {
-      const rawDate = firstValue(r, ['Date','Class Date','Start Date','Start date']);
+      const normaliseHeader = value => String(value || '').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+      const scheduleValue = aliases => firstValue(r, aliases) || Object.entries(r || {}).find(([header]) => aliases.some(alias => normaliseHeader(header) === normaliseHeader(alias)))?.[1] || '';
+      const startDateTime = scheduleValue(['Start Date/Time','Start Date Time','Start Date & Time','Start','Class Start','Class Start Date Time']);
+      const endDateTime = scheduleValue(['End Date/Time','End Date Time','End Date & Time','End','Class End','Class End Date Time']);
+      const dateTimePart = (value, part) => {
+        const text = String(value || '').trim();
+        if (!text) return '';
+        if (part === 'time') return text.match(/\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?\b/i)?.[0] || text.match(/\b\d{1,2}\s*[AP]M\b/i)?.[0] || '';
+        return text.match(/\b\d{1,4}[/-]\d{1,2}[/-]\d{1,4}\b/)?.[0] || '';
+      };
+      const rawDate = scheduleValue(['Date','Class Date','Start Date','Start date','Class Start Date']) || dateTimePart(startDateTime, 'date');
       let day = firstValue(r, ['Day','Day of Week','Weekday']);
       if (!day && rawDate) {
         const d = new Date(rawDate);
         if (!isNaN(d)) day = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][d.getDay()];
       }
-      const className = firstValue(r, ['Class','Class Name','Class name','Description','Service','Session Type','Type']);
-      const startTime = firstValue(r, ['Start Time','Start time','Time','Class Time','Begin Time']);
-      const endTime = firstValue(r, ['End Time','End time','Finish Time']);
-      const instructor = fixName(firstValue(r, ['Instructor','Teacher','Staff','Staff Name']));
-      const capacity = toNum(firstValue(r, ['Capacity','Max Capacity','Max','Spots','Total Spots']));
-      const booked = toNum(firstValue(r, ['Booked','Enrolled','Registered','Signups','Sign-ups','Reservations']));
-      const waitlist = toNum(firstValue(r, ['Waitlist','Wait List','Waitlisted']));
+      const className = scheduleValue(['Class','Class Name','Class name','ClassName','Class Type','Class Type Name','Class Description','Description','Service','Session Type','Type','Name']);
+      const startTime = scheduleValue(['Start Time','Start time','Time','Class Time','Begin Time','Class Start Time']) || dateTimePart(startDateTime, 'time');
+      const endTime = scheduleValue(['End Time','End time','Finish Time','Class End Time']) || dateTimePart(endDateTime, 'time');
+      const instructor = fixName(scheduleValue(['Instructor','Instructor Name','Teacher','Teacher Name','Staff','Staff Name','Staff Full Name']));
+      const capacity = toNum(scheduleValue(['Capacity','Class Capacity','Max Capacity','Max','Spots','Total Spots','Max Enrollments','Maximum Enrollment']));
+      const booked = toNum(scheduleValue(['Booked','Booked Count','Enrolled','Enrollments','Registered','Signed Up','Signups','Sign-ups','Reservations']));
+      const waitlist = toNum(scheduleValue(['Waitlist','Wait List','Waitlisted','Waitlist Count']));
       return {
         day,
         date: rawDate,
@@ -2173,7 +2270,7 @@ function aggregateData() {
         end_time: endTime,
         name: className,
         instructor,
-        room: firstValue(r, ['Room','Location','Studio']),
+        room: scheduleValue(['Room','Location','Class Location','Studio']),
         capacity,
         booked,
         waitlist,
@@ -2184,13 +2281,9 @@ function aggregateData() {
     .sort((a,b) => (a.day_order - b.day_order) || String(a.time).localeCompare(String(b.time)) || String(a.name).localeCompare(String(b.name)));
   }
   function parseMDY(str) {
-    if (!str) return null;
-    const p = str.trim().split('/');
-    if (p.length !== 3) return null;
-    const m = parseInt(p[0]), d = parseInt(p[1]);
-    let y = parseInt(p[2]);
-    if (y > 0 && y < 100) y += 2000;
-    if (!m || !d || !y) return null;
+    const iso = PranaMembership.date(str);
+    if (!iso) return null;
+    const [y, m, d] = iso.split('-').map(Number);
     return { y, m, d };
   }
   function mondayOfDate(y, m, d) {
@@ -2248,6 +2341,8 @@ function aggregateData() {
   // Phone resolver: prefer mobile from 03 (by ID, then by name),
   // fall back to home phone from 07, otherwise empty.
   function resolvePhone(row) {
+    const direct = firstValue(row, ['Mobile phone']);
+    if (direct && direct !== '-') return direct;
     const id = String(memberIdValue(row)||'').trim();
     if (id && mobileById[id]) return mobileById[id];
     const fn = String(memberFirstName(row)||'').trim().toLowerCase();
@@ -2288,31 +2383,42 @@ function aggregateData() {
     }
   } catch(e) { console.error('weekOf error:', e); }
 
-  if (!weekOf) {
-    const now = new Date();
-    weekOf = mondayOfDate(now.getFullYear(), now.getMonth()+1, now.getDate());
+  if (!weekOf) throw new Error('No valid reporting dates found in sales or attendance. Nothing has been saved.');
+  for (const [label, rows, column] of [['Sales', salesRows, 'Sale Date'], ['Attendance', attendRows, 'Date']]) {
+    const weeks = new Set(rows.map(row => parseMDY(row[column])).filter(Boolean).map(({y,m,d}) => mondayOfDate(y,m,d)));
+    if ([...weeks].some(week => week !== weekOf)) throw new Error(label + ' dates do not match one reporting week. Export the same Monday-Sunday period before saving.');
   }
   const [wsY, wsM, wsD] = weekOf.split('-').map(Number);
   const weekStart = new Date(wsY, wsM - 1, wsD, 0, 0, 0, 0);
   const weekEnd = new Date(wsY, wsM - 1, wsD + 6, 23, 59, 59, 999);
 
-  const activeMemberRows = mergeMemberSources(activeRows, retMgmtRows, true, false);
+  const membershipAccounting = PranaMembership.build({
+    active: activeRows, week: weekOf,
+    product: memberProduct, label: memberProductLabel
+  });
+  const activeMemberRows = membershipAccounting.activeRows;
+  const membership_audit = membershipAccounting.audit;
   const active_count = activeMemberRows.length;
-  const member_product_counts = activeMemberRows.reduce((acc, r) => {
-    const label = memberProductLabel(memberProduct(r));
-    if (label) acc[label] = (acc[label] || 0) + 1;
-    return acc;
-  }, {});
+  const member_product_counts = membership_audit.member_product_counts;
 
   // MRR = sum of active Prana/Prana Plus monthly amounts; defaults to the configured tier price when the export has no amount column.
-  const mrr = activeMemberRows.reduce((s,r) => s + memberMonthlyAmount(r), 0);
+  const mrr = membershipAccounting.mrr;
 
   // Pack & Class Sales — exclude membership purchases
+  const automation_breakdown = { fees:0, single_sessions:0, packs:0, other:0 };
+  const automation_line_counts = { fees:0, single_sessions:0, packs:0, other:0 };
   const non_autopay_total = salesRows.reduce((s,r) => {
     const item = (r['Item name']||'').trim();
     if (memberProduct({ 'Item name': item })) return s;
-    return s + toNum(r['Item Total'] || r['Total'] || r['Amount'] || 0);
+    const amount = toNum(r['Item Total'] || r['Total'] || r['Amount'] || 0);
+    const category = automationRevenueCategory(item);
+    automation_breakdown[category] += amount;
+    automation_line_counts[category]++;
+    return s + amount;
   }, 0);
+  Object.keys(automation_breakdown).forEach(key => {
+    automation_breakdown[key] = Math.round(automation_breakdown[key] * 100) / 100;
+  });
 
   // Weekly Sales = MRR + non-autopay
   const total_weekly_revenue = mrr + non_autopay_total;
@@ -2342,91 +2448,53 @@ function aggregateData() {
     }, []);
 
   // New Prana/Prana Plus members this week
-  const first_visit_count = activeMemberRows.filter(r => {
-    const ms = firstValue(r, ['Member Since','Start Date','Start date','Join Date','Joined Date']);
-    return dateFallsInWeek(ms, weekStart, weekEnd);
-  }).length;
+  const first_visit_count = null;
 
   // Cancelled this week
-  const cancelled_count = cancelRows.filter(r => {
-    if (!isMemberProductRow(r)) return false;
-    const dateStr = firstValue(r, ['Cancellation Date','Cancelled Date','Cancel Date','Termination Date','End Date']);
-    return dateFallsInWeek(dateStr, weekStart, weekEnd);
-  }).length;
+  const cancelled_count = null;
 
   const first_time_visitors = firstRows.length;
 
-  // Active member health map
+  const retentionIdentity = row => ({
+    id: /[eE][+-]?\d+/.test(memberIdValue(row)) ? '' : memberIdValue(row),
+    email: firstValue(row,['Email','Email Address']).trim().toLowerCase(), name:rowName(row),
+    phone:firstValue(row,['Mobile phone','Home phone','Phone','Phone #','Phone Number']).replace(/\D/g,'').replace(/^1(?=\d{10}$)/,'')
+  });
+  const historyRows=get('14_visit_history');
+  const directoryRows=get('15_member_directory');
+  const historyLoaded=state.fileMap['14_visit_history']?.status==='ok';
+  if(state.fileMap['15_member_directory']?.status==='ok') {
+    const headers=state.fileMap['15_member_directory'].headers||[];
+    const has=names=>names.some(n=>headers.some(h=>h.trim().toLowerCase()===n.toLowerCase()));
+    if(!has(['Client ID','ID'])||!has(['Email','Email Address'])||!(has(['Name','Client','Client Name'])||has(['First name','First Name']))) throw Error('Client directory requires exact Client ID, name and email columns.');
+    if(directoryRows.some(r=>!memberIdValue(r)||/[eE][+-]?\d+/.test(memberIdValue(r)))) throw Error('Client directory IDs must be exported as complete text, not scientific notation.');
+  }
+  if(historyLoaded) {
+    const headers=state.fileMap['14_visit_history'].headers || Object.keys(historyRows[0]||{});
+    if(!['Date','Client ID','Status','Start time','Description'].every(h=>headers.some(k=>k.trim().toLowerCase()===h.toLowerCase()))) throw Error('Visit history requires Date, Client ID, Status, Start time and Description columns from Attendance Analysis.');
+    if(!state.historyStart||!state.historyEnd) throw Error('Enter the visit-history export start and end dates.');
+  }
+  const retentionEvidence = PranaRetention.build({
+    active:activeMemberRows, retention:retMgmtRows, attendance:attendRows, week:weekOf,
+    identify:retentionIdentity, name:rowName,
+    plan:row=>memberProductLabel(memberProduct(row)), phone:resolvePhone,
+    profiles:[...directoryRows,...firstRows,...noReturnRows],
+    otherAttendance:[...noRevRows,...get('11_attendance_with_revenue')],
+    history:historyRows,coverage:historyLoaded?{start:state.historyStart,end:state.historyEnd}:null
+  });
+  // Preserve the lookup used by the separate no-return report.
   const memberMap = {};
-  activeMemberRows.forEach(r => {
-    const name = rowName(r);
-    if (!name) return;
-    const c30  = parseInt(r['Check Ins 30 Day']||'0') || 0;
-    const cYTD = parseInt(r['Check Ins YTD']||'0') || 0;
-    const lv   = r['Last'] || '';
-    const freeze = (r['Freeze']||'') === 'Yes';
-    let daysAbsent = null;
-    try { const d = new Date(lv); if (!isNaN(d)) daysAbsent = Math.floor((weekEnd - d) / 86400000); } catch {}
-    let health = 'green';
-    if (freeze) health = 'frozen';
-    else if (c30 === 0 || daysAbsent >= 21) health = 'red';
-    else if (c30 <= 2) health = 'amber';
-    // FIX D: phone now resolved from 03_members_active.csv (Mobile) first.
-    memberMap[name.toLowerCase()] = {
-      name, email: (r['Email']||'').trim(), phone: resolvePhone(r),
-      membership: firstValue(r, ['Membership Type','Membership','Membership Tier','Plan','Product']) || memberProductLabel(memberProduct(r)),
-      member_since: r['Member Since']||'', checkins_30: c30, checkins_ytd: cYTD,
-      last_visit: lv, days_absent: daysAbsent, health, freeze,
-    };
-  });
-
-  const allF = Object.values(memberMap);
-  const health_summary = {
-    green:  allF.filter(f => f.health==='green').length,
-    amber:  allF.filter(f => f.health==='amber').length,
-    red:    allF.filter(f => f.health==='red').length,
-    frozen: allF.filter(f => f.freeze).length,
-  };
-
-  const enrichForDorian = f => ({
-    name: f.name, email: f.email, phone: f.phone, membership: f.membership,
-    last_visit: f.last_visit, days_absent: f.days_absent||0,
-    lifetime_visits: f.checkins_ytd||0, checkins_30: f.checkins_30||0,
-    member_since: f.member_since, health: f.health,
-  });
-
-  const dorianCritical = allF
-    .filter(f => f.health === 'red' && !f.freeze && f.days_absent >= 14 && f.days_absent < 30 && (f.checkins_ytd||0) > 0)
-    .sort((a,b) => (b.days_absent||0) - (a.days_absent||0))
-    .map(enrichForDorian);
-
-  const dorianWatch = allF
-    .filter(f => f.health === 'amber' && !f.freeze)
-    .sort((a,b) => (b.days_absent||0) - (a.days_absent||0))
-    .map(enrichForDorian);
-
-  const dorianLost = allF
-    .filter(f => f.health === 'red' && !f.freeze && (f.days_absent||0) >= 30 && (f.checkins_ytd||0) > 0)
-    .sort((a,b) => (b.days_absent||0) - (a.days_absent||0))
-    .map(enrichForDorian);
-
-  const dorianNeverVisited = allF
-    .filter(f => !f.freeze && (f.checkins_ytd||0) === 0)
-    .map(f => ({ ...enrichForDorian(f), never_visited: true }));
-
-  const browser_dorian = {
-    critical: dorianCritical,
-    watch: dorianWatch,
-    lost: dorianLost,
-    never_visited: dorianNeverVisited,
-  };
+  retentionEvidence.people.forEach((person,index)=>{memberMap[index]=person;});
+  const health_summary = retentionEvidence.health_summary;
+  const browser_dorian = retentionEvidence.dorian;
 
   const no_return_members = noReturnRows
     .filter(r => memberProduct(r))
     .slice(0, 20)
     .map(r => {
       const name   = fixName(r['Client']||'');
-      const enrich = memberMap[name.toLowerCase()] || {};
+      const matches = Object.values(memberMap).filter(person => person.name.toLowerCase() === name.toLowerCase());
+      const enrich = matches.length === 1 ? matches[0] : {};
       return {
         name, email: enrich.email||(r['Email']||'').trim(),
         phone: enrich.phone||(r['Phone']||'').trim(),
@@ -2441,39 +2509,27 @@ function aggregateData() {
     });
 
   // FIX D: phone now resolved from 03_members_active.csv (Mobile) first.
-  const new_founder_members = activeMemberRows
-    .filter(r => dateFallsInWeek(firstValue(r, ['Member Since','Start Date','Start date','Join Date','Joined Date']), weekStart, weekEnd))
-    .map(r => ({
-      name: rowName(r),
-      email: (r['Email']||'').trim(), phone: resolvePhone(r),
-      membership: firstValue(r, ['Membership Type','Membership','Membership Tier','Plan','Product']) || memberProductLabel(memberProduct(r)),
-      member_since: r['Member Since']||'',
-      visits_so_far: parseInt(r['Check Ins YTD']||'0')||0,
-    }));
+  const new_founder_members = retentionEvidence.new_members;
 
   const cancelled_members = cancelRows
-    .filter(r => {
-      if (!isMemberProductRow(r)) return false;
-      const dateStr = firstValue(r, ['Cancellation Date','Cancelled Date','Cancel Date','Termination Date','End Date']);
-      return dateFallsInWeek(dateStr, weekStart, weekEnd);
-    })
+    .filter(r => memberProduct(r) && dateFallsInWeek(firstValue(r, ['Cancellation Date','Cancelled Date','Cancel Date']), weekStart, weekEnd))
     .map(r => {
       const name   = (String(r['Name']||'').trim() || rowName(r));
-      const enrich = memberMap[name.toLowerCase()] || {};
-      const cYTD   = enrich.checkins_ytd||0;
+      const source = PranaMembership.uniqueMatch(PranaMembership.identity(r), retMgmtRows);
+      const cYTD = source && firstValue(source, ['Check Ins YTD']) !== '' ? toNum(source['Check Ins YTD']) : null;
       const cancelDateRaw = firstValue(r, ['Cancellation Date','Cancelled Date','Cancel Date','Termination Date','End Date']).replace(/^Terminated from\s*/i,'').trim();
       return {
         name, email: (r['Email Address ']||r['Email']||'').trim(),
         phone: (r['Phone Number']||r['Phone']||'').trim(),
-        membership: firstValue(r, ['Membership Type','Membership','Membership Tier','Pricing Option','Plan','Product']) || enrich.membership || memberProductLabel(memberProduct(r)),
+        membership: firstValue(r, ['Membership Type','Membership','Membership Tier','Pricing Option','Plan','Product']) || memberProductLabel(memberProduct(r)),
         cancel_date: cancelDateRaw,
-        lifetime_visits: cYTD, member_since: enrich.member_since||'',
-        churn_signal: cYTD<=3?'never_formed_habit':cYTD<=10?'early_churn':'long_term_churn',
+        lifetime_visits: cYTD, member_since: source?.['Member Since']||'',
+        churn_signal: cYTD == null ? 'unknown' : cYTD<=3?'never_formed_habit':cYTD<=10?'early_churn':'long_term_churn',
       };
     });
 
   const memberIds = new Set(
-    activeMemberRows.map(r => (r['ID']||'').trim()).filter(Boolean)
+    activeMemberRows.flatMap(r => [PranaMembership.identity(r).id, r._source_id]).filter(Boolean)
   );
 
   const classMap   = {};
@@ -2481,6 +2537,7 @@ function aggregateData() {
   const timeMap    = {};
   const dayMap     = {};
   const sessionsSeen = new Set();
+  const sessionDetails = new Map();
   const days       = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
   let late_cancel_count    = 0;
   let member_visits_total = 0;
@@ -2508,6 +2565,16 @@ function aggregateData() {
 
     const sessionKey = className + '|' + dateStr + '|' + startTime;
     sessionsSeen.add(sessionKey);
+    // Retain aggregate session evidence for the monthly scheduler; never retain client fields.
+    const scheduleSessionKey = sessionKey + '|' + instructor;
+    if (!sessionDetails.has(scheduleSessionKey)) {
+      const parsedDate = new Date(dateStr);
+      const date = isNaN(parsedDate) ? '' : [parsedDate.getFullYear(), String(parsedDate.getMonth()+1).padStart(2,'0'), String(parsedDate.getDate()).padStart(2,'0')].join('-');
+      sessionDetails.set(scheduleSessionKey, {name:className, date, day:dayName, time:startTime, end_time:r['End time']||r['End Time']||'', instructor, visits:0, late_cancels:0});
+    }
+    const sessionDetail = sessionDetails.get(scheduleSessionKey);
+    if (status.includes('signed')) sessionDetail.visits++;
+    else if (status.includes('late cancel')) sessionDetail.late_cancels++;
 
     if (!classMap[className]) classMap[className] = {
       name: className, visits:0, founder_visits:0, member_visits:0, late_cancels:0,
@@ -2591,10 +2658,21 @@ function aggregateData() {
     week_of: weekOf,
     sales_total:          Math.round(non_autopay_total),
     non_autopay_total:    Math.round(non_autopay_total),
+    automation_breakdown,
+    automation_line_counts,
+    calculation_sources: {
+      members: activeMemberRows.map(row => ({name:rowName(row), plan:memberProductLabel(memberProduct(row))})),
+      sales: salesRows.filter(row => !memberProduct({'Item name':(row['Item name']||'').trim()})).map(row => ({
+        item:(row['Item name']||'').trim(), category:automationRevenueCategory(row['Item name']),
+        amount:toNum(row['Item Total'] || row['Total'] || row['Amount'] || 0)
+      }))
+    },
     autopay_total:        mrr,
     mrr:                  mrr,
     total_weekly_revenue: Math.round(total_weekly_revenue),
     active_count,
+    membership_audit,
+    retention_audit: retentionEvidence.audit,
     cancelled_count,
     first_visit_count,
     first_time_visitors,
@@ -2606,6 +2684,7 @@ function aggregateData() {
     new_founder_members,
     cancelled_members,
     class_data,
+    session_data: [...sessionDetails.values()].filter(row => row.date && row.time && row.name),
     class_schedule,
     health_summary,
     member_product_counts,
@@ -2630,16 +2709,17 @@ async function processFiles() {
     const browserData = aggregateData();
 
     const historyForPrompt = state.allWeeksData
-      .filter(w => w.week_of !== browserData.week_of)
+      .filter(w => w.week_of < browserData.week_of)
       .sort((a,b) => a.week_of > b.week_of ? 1 : -1)
       .slice(-4)
       .map(w => ({
         week_of:       w.week_of,
-        active_count:  w.membership?.active_count || 0,
-        new_this_week: w.membership?.new_this_week || 0,
-        churned:       w.membership?.churned_this_week || 0,
-        net_growth:    w.membership?.net_growth || 0,
+        active_count:  w.membership?.active_count ?? null,
+        net_growth:    w.membership?.net_growth ?? null,
         mrr:           w.revenue?.mrr || 0,
+        total_weekly_revenue: w.revenue?.total_weekly ?? null,
+        non_autopay_total: w.revenue?.pack_and_class ?? null,
+        automation_breakdown: w.revenue?.automation_breakdown || null,
         member_product_counts: w.member_product_counts || {},
         avg_visits:    w.avg_founder_visits || 0,
         health:        w.health_summary || {},
@@ -2660,6 +2740,9 @@ async function processFiles() {
 
     // Browser is source of truth — override Claude's computed values
     current.health_summary      = browserData.health_summary;
+    current.membership_audit    = browserData.membership_audit;
+    current.retention_audit     = browserData.retention_audit;
+    current.calculation_sources = browserData.calculation_sources;
     current.member_product_counts = browserData.member_product_counts;
     current.avg_founder_visits  = browserData.avg_founder_visits;
     current.founder_classes     = browserData.founder_classes;
@@ -2670,7 +2753,9 @@ async function processFiles() {
     current.first_time_visitors = browserData.first_time_visitors;
     current.class_data          = browserData.class_data;
     current.class_schedule      = browserData.class_schedule;
+    current.session_data        = browserData.session_data;
     current.dorian              = browserData.browser_dorian;
+    current.dorian.win_back     = browserData.cancelled_members;
     current.failed_payments     = browserData.failed_payments;
     current.total_sessions      = browserData.total_sessions;
     current.avg_per_session     = browserData.avg_per_session;
@@ -2678,11 +2763,11 @@ async function processFiles() {
     current.revenue = current.revenue || {};
     current.revenue.mrr = browserData.mrr;
     current.revenue.pack_and_class = Math.round(browserData.non_autopay_total);
+    current.revenue.automation_breakdown = browserData.automation_breakdown;
+    current.revenue.automation_line_counts = browserData.automation_line_counts;
     current.revenue.total_weekly = Math.round(browserData.total_weekly_revenue);
-    current.revenue.mrr_pct = browserData.total_weekly_revenue > 0
-      ? Math.round(browserData.mrr / browserData.total_weekly_revenue * 100) : 0;
     current.revenue.revenue_per_member = browserData.active_count > 0
-      ? Math.round(browserData.total_weekly_revenue / browserData.active_count) : 0;
+      ? Math.round(browserData.mrr / browserData.active_count) : 0;
     current.revenue.arr_at_risk = (browserData.failed_payments || [])
       .reduce((s,p) => {
         const amount = parseMoney(p.monthly_amount || p.amount);
@@ -2692,34 +2777,16 @@ async function processFiles() {
 
     current.membership = current.membership || {};
     current.membership.active_count = browserData.active_count;
-    current.membership.new_this_week = browserData.first_visit_count;
-    current.membership.churned_this_week = browserData.cancelled_count;
-    const membershipFlowNet = browserData.first_visit_count - browserData.cancelled_count;
-    current.membership.net_growth = membershipFlowNet;
-    current.membership.other_status_changes = 0;
-    current.membership.churn_rate_pct = browserData.active_count > 0
-      ? Math.round(browserData.cancelled_count / browserData.active_count * 1000) / 10 : 0;
     current.membership.progress_to_800_pct = Math.round(browserData.active_count / 800 * 100);
     current.membership.failed_payment_count = browserData.failed_payments?.length || 0;
 
-    // Net Growth is the actual active member headcount movement.
-    // New-minus-churn remains an operating flow detail; any remainder is status movement
-    // such as Suspended/Declined members returning to Active.
-    current.warnings = Array.isArray(current.warnings)
-      ? current.warnings.filter(w => !/net growth mismatch|new minus churned/i.test(String(w)))
-      : [];
+    current.warnings = [];
+    current.baseline_corrected = true;
     const prevForRecon = state.allWeeksData
-      .filter(w => w.week_of !== current.week_of)
+      .filter(w => w.week_of < current.week_of)
       .sort((a,b) => a.week_of > b.week_of ? 1 : -1)
       .slice(-1)[0];
-    if (prevForRecon) {
-      const headcountDelta = current.membership.active_count - (prevForRecon.membership?.active_count || 0);
-      current.membership.net_growth = headcountDelta;
-      current.membership.other_status_changes = headcountDelta - membershipFlowNet;
-    }
-
-    // ─── FIX C: Mark this row as baseline-corrected ──
-    current.baseline_corrected = true;
+    PranaMembership.reconcile(current, prevForRecon);
 
     const saveRes = await fetch('/api/save', {
       method:  'POST',
@@ -2765,14 +2832,15 @@ function renderTrends() {
   const latest = sorted[n-1];
   const ti     = latest.trends_intelligence || {};
 
-  const avgNetGrowth = sorted.reduce((s,w) => s + (w.membership?.net_growth||0), 0) / n;
+  const knownGrowth = sorted.map(w => w.membership?.net_growth).filter(Number.isFinite);
+  const avgNetGrowth = knownGrowth.length ? knownGrowth.reduce((a,b) => a+b, 0) / knownGrowth.length : null;
   const remaining    = 800 - (latest.membership?.active_count || 0);
   const weeksTo800   = avgNetGrowth > 0 ? Math.ceil(remaining / avgNetGrowth) : null;
   const monthsTo800  = weeksTo800 ? Math.round(weeksTo800 / 4.3 * 10) / 10 : null;
 
-  const churnByWeek = sorted.map(w => w.membership?.churned_this_week || 0);
-  const churnTrend = churnByWeek.length >= 2
-    ? (churnByWeek[churnByWeek.length-1] > churnByWeek[churnByWeek.length-2] ? 'up' : churnByWeek[churnByWeek.length-1] < churnByWeek[churnByWeek.length-2] ? 'down' : 'flat')
+  const activeByWeek = sorted.map(w => w.membership?.active_count || 0);
+  const activeTrend = activeByWeek.length >= 2
+    ? (activeByWeek[activeByWeek.length-1] > activeByWeek[activeByWeek.length-2] ? 'up' : activeByWeek[activeByWeek.length-1] < activeByWeek[activeByWeek.length-2] ? 'down' : 'flat')
     : 'flat';
 
   const visitsByWeek = sorted.map(w => w.avg_founder_visits || 0);
@@ -2780,14 +2848,7 @@ function renderTrends() {
     ? (visitsByWeek[visitsByWeek.length-1] > visitsByWeek[visitsByWeek.length-2] ? 'up' : visitsByWeek[visitsByWeek.length-1] < visitsByWeek[visitsByWeek.length-2] ? 'down' : 'flat')
     : 'flat';
 
-  const netMRRByWeek = sorted.map(w => {
-    const avgPrice = w.membership?.active_count > 0
-      ? Math.round((w.revenue?.mrr || 0) / w.membership.active_count)
-      : DEFAULT_MEMBER_PRICE;
-    const gained = (w.membership?.new_this_week || 0) * avgPrice;
-    const lost   = (w.membership?.churned_this_week || 0) * avgPrice;
-    return { week_of: w.week_of, gained, lost, net: gained - lost };
-  });
+  const netMRRByWeek = sorted.map(w => ({ week_of: w.week_of, net: w.membership?.mrr_change ?? null }));
 
   const trendArrow = (t) => t === 'up' ? '↑' : t === 'down' ? '↓' : '→';
   const trendColor = (t, goodDir) => {
@@ -2797,8 +2858,9 @@ function renderTrends() {
 
   const trendActionsBlock = ti.trend_actions && ti.trend_actions.length ? `
     <div style="background:var(--ink);border-radius:var(--radius-lg);padding:20px;margin-bottom:20px">
-      <div style="font-size:10px;font-weight:600;letter-spacing:0.14em;color:rgba(255,255,255,0.35);text-transform:uppercase;margin-bottom:10px">TREND-BASED ACTIONS · WEEK OF ${latest.week_of}</div>
+      <div style="font-size:10px;font-weight:600;letter-spacing:0.14em;color:rgba(255,255,255,0.35);text-transform:uppercase;margin-bottom:10px">SAVED TREND BRIEFING · WEEK OF ${latest.week_of}</div>
       ${ti.trend_summary ? '<div style="font-size:14px;color:rgba(255,255,255,0.75);line-height:1.7;margin-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:14px">' + ti.trend_summary + '</div>' : ''}
+      ${ti.projection ? '<div style="font-size:12px;color:rgba(255,255,255,0.75);line-height:1.7;margin-bottom:16px">Saved projection: ' + ti.projection + '</div>' : ''}
       <div style="display:flex;flex-direction:column;gap:14px">
         ${ti.trend_actions.map(a => {
           const isUrgent = (a.label||'').toUpperCase().includes('URGENT');
@@ -2817,36 +2879,34 @@ function renderTrends() {
       <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:14px">Projection to 800 Active Members</div>
       <div style="display:flex;align-items:baseline;gap:12px;margin-bottom:12px;flex-wrap:wrap">
         <div style="font-family:var(--display);font-size:32px;color:${weeksTo800 ? 'var(--green)' : 'var(--red)'}">${weeksTo800 ? monthsTo800 + ' months' : 'Not on track'}</div>
-        <div style="font-size:13px;color:var(--ink-3)">${weeksTo800 ? '~' + weeksTo800 + ' weeks at current pace' : 'Net growth is negative — address churn first'}</div>
+        <div style="font-size:13px;color:var(--ink-3)">${weeksTo800 ? '~' + weeksTo800 + ' weeks at current pace' : 'No positive weekly active-member growth established'}</div>
       </div>
       <div style="height:8px;background:var(--border);border-radius:4px;overflow:hidden;margin-bottom:10px">
         <div style="height:100%;background:var(--green);border-radius:4px;width:${Math.min((latest.membership?.active_count||0)/800*100,100)}%;transition:width 0.6s ease"></div>
       </div>
       <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--ink-3)">
         <span>${latest.membership?.active_count||0} members now</span>
-        <span>${800-(latest.membership?.active_count||0)} to go · avg ${avgNetGrowth > 0 ? '+' : ''}${Math.round(avgNetGrowth*10)/10} net/week</span>
+        <span>${800-(latest.membership?.active_count||0)} to go · avg ${avgNetGrowth == null ? 'unavailable' : (avgNetGrowth > 0 ? '+' : '') + Math.round(avgNetGrowth*10)/10} net/week</span>
       </div>
-      ${ti.projection ? '<div style="margin-top:12px;padding:10px 12px;background:var(--green-light);border-radius:var(--radius);font-size:13px;color:var(--green)">' + ti.projection + '</div>' : ''}
     </div>`;
 
   const signalsBlock = `
-    <div class="g2" style="margin-bottom:20px">
+    <div class="g2" style="margin-bottom:20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))">
       <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:18px 20px;box-shadow:var(--shadow)">
-        <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:10px">Churn Trend</div>
+        <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:10px">Active Members</div>
         <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:8px">
-          <span style="font-family:var(--display);font-size:26px;color:${trendColor(churnTrend,'down')}">${trendArrow(churnTrend)}</span>
-          <span style="font-size:13px;color:var(--ink-2)">${churnTrend === 'up' ? 'Accelerating' : churnTrend === 'down' ? 'Improving' : 'Stable'}</span>
+          <span style="font-family:var(--display);font-size:26px;color:${trendColor(activeTrend,'up')}">${trendArrow(activeTrend)}</span>
+          <span style="font-size:13px;color:var(--ink-2)">${activeTrend === 'up' ? 'Increasing' : activeTrend === 'down' ? 'Decreasing' : 'Stable'}</span>
         </div>
         <div style="display:flex;gap:6px;align-items:flex-end;height:40px;margin-bottom:8px">
-          ${churnByWeek.map((v,i) => {
-            const maxC = Math.max(...churnByWeek) || 1;
+          ${activeByWeek.map((v,i) => {
+            const maxC = Math.max(...activeByWeek) || 1;
             const h = Math.max(Math.round(v/maxC*100),4);
-            const isLast = i === churnByWeek.length - 1;
-            return '<div style="flex:1;background:' + (isLast ? 'var(--red)' : 'var(--border)') + ';border-radius:2px;height:' + h + '%;align-self:flex-end" title="' + v + ' churned"></div>';
+            const isLast = i === activeByWeek.length - 1;
+            return '<div style="flex:1;background:' + (isLast ? 'var(--green)' : 'var(--border)') + ';border-radius:2px;height:' + h + '%;align-self:flex-end" title="' + v + ' active members"></div>';
           }).join('')}
         </div>
-        <div style="font-size:11px;color:var(--ink-3)">${churnByWeek.join(' → ')} cancellations per week</div>
-        ${ti.churn_diagnosis ? '<div style="margin-top:10px;font-size:12px;color:var(--ink-2);line-height:1.6;border-top:1px solid var(--border);padding-top:10px">' + ti.churn_diagnosis + '</div>' : ''}
+        <div style="font-size:11px;color:var(--ink-3)">${activeByWeek.join(' → ')} active members</div>
       </div>
       <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:18px 20px;box-shadow:var(--shadow)">
         <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:10px">Engagement Signal <span style="font-weight:400;color:var(--ink-3)">(leads churn by 2–3 wks)</span></div>
@@ -2870,19 +2930,15 @@ function renderTrends() {
 
   const netMRRBlock = `
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:20px;margin-bottom:20px;box-shadow:var(--shadow)">
-      <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:14px">Net MRR Movement — New Member Revenue vs Churn Loss</div>
+      <div style="font-size:10px;font-weight:600;letter-spacing:0.1em;color:var(--ink-3);text-transform:uppercase;margin-bottom:14px">Weekly MRR Change</div>
       ${netMRRByWeek.map((w,i) => {
         const isLast = i === netMRRByWeek.length - 1;
         return '<div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;padding:' + (isLast?'10px 12px':'6px 0') + ';background:' + (isLast?'var(--green-light)':'transparent') + ';border-radius:' + (isLast?'var(--radius)':'0') + '">' +
           '<div style="font-family:var(--mono);font-size:11px;color:var(--ink-3);width:80px;flex-shrink:0">' + w.week_of + '</div>' +
           '<div style="flex:1;display:flex;gap:4px;align-items:center;flex-wrap:wrap">' +
-            '<span style="font-size:12px;color:var(--green);font-weight:500">+' + fmtC(w.gained) + '</span>' +
-            '<span style="font-size:11px;color:var(--ink-3)">gained</span>' +
-            '<span style="font-size:11px;color:var(--ink-3);margin:0 4px">·</span>' +
-            '<span style="font-size:12px;color:var(--red);font-weight:500">−' + fmtC(w.lost) + '</span>' +
-            '<span style="font-size:11px;color:var(--ink-3)">lost</span>' +
+            '<span style="font-size:11px;color:var(--ink-3)">vs previous week</span>' +
           '</div>' +
-          '<div style="font-family:var(--mono);font-size:13px;font-weight:600;color:' + (w.net>=0?'var(--green)':'var(--red)') + ';flex-shrink:0">' + (w.net>=0?'+':'') + fmtC(w.net) + '</div>' +
+          '<div style="font-family:var(--mono);font-size:13px;font-weight:600;color:' + (w.net>=0?'var(--green)':'var(--red)') + ';flex-shrink:0">' + (w.net == null ? '—' : (w.net>0?'+':'') + fmtC(w.net)) + '</div>' +
         '</div>';
       }).join('')}
     </div>`;
@@ -2896,8 +2952,7 @@ function renderTrends() {
             <tr style="border-bottom:2px solid var(--border)">
               <th style="text-align:left;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">Week</th>
               <th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">Members</th>
-              <th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">New</th>
-              <th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">Churned</th>
+              ${PranaMembership.PLANS.map(plan => '<th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);white-space:nowrap">' + plan + ' (change)</th>').join('')}
               <th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">Net</th>
               <th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">MRR</th>
               <th style="text-align:right;padding:8px 10px;font-size:10px;font-weight:600;color:var(--ink-3);text-transform:uppercase;white-space:nowrap">Avg Visits</th>
@@ -2906,13 +2961,15 @@ function renderTrends() {
           <tbody>
             ${sorted.map((w,i) => {
               const isLatest = i === sorted.length - 1;
-              const net = w.membership?.net_growth || 0;
+              const net = w.membership?.net_growth ?? null;
               return '<tr style="border-bottom:1px solid var(--border);background:' + (isLatest ? 'var(--green-light)' : 'transparent') + '">' +
                 '<td style="padding:9px 10px;font-weight:' + (isLatest?'600':'400') + ';color:var(--ink);white-space:nowrap">' + w.week_of + (isLatest?' ★':'') + '</td>' +
-                '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:var(--ink)">' + (w.membership?.active_count||'—') + '</td>' +
-                '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:var(--green)">+' + (w.membership?.new_this_week||0) + '</td>' +
-                '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:' + ((w.membership?.churned_this_week||0)>0?'var(--red)':'var(--ink-3)') + '">' + (w.membership?.churned_this_week||0) + '</td>' +
-                '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:' + (net>0?'var(--green)':net<0?'var(--red)':'var(--ink-3)') + '">' + (net>0?'+':'') + net + '</td>' +
+                '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:var(--ink)">' + (w.membership?.active_count ?? '—') + '</td>' +
+                PranaMembership.PLANS.map(plan => {
+                  const delta = w.membership?.product_changes?.[plan];
+                  return '<td style="padding:9px 10px;text-align:right;white-space:nowrap">' + (w.member_product_counts?.[plan] ?? '—') + ' (' + (delta == null ? '—' : (delta>0?'+':'') + delta) + ')</td>';
+                }).join('') +
+                '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:' + (net>0?'var(--green)':net<0?'var(--red)':'var(--ink-3)') + '">' + (net == null ? '—' : (net>0?'+':'') + net) + '</td>' +
                 '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:var(--green)">' + fmtC(w.revenue?.mrr||0) + '</td>' +
                 '<td style="padding:9px 10px;text-align:right;font-family:var(--mono);font-size:12px;color:' + ((w.avg_founder_visits||0)>=3?'var(--green)':'var(--amber)') + '">' + (w.avg_founder_visits||0) + '/wk</td>' +
               '</tr>';
@@ -2965,7 +3022,7 @@ async function fetchDashboardJSON(url, attempts = 2) {
 async function loadWeekRecord(weekOf) {
   const cached = state.allWeeksData.find(w => w.week_of === weekOf);
   if (cached) return cached;
-  const result = await fetchDashboardJSON('/api/read?action=read_week&week_of=' + encodeURIComponent(weekOf));
+  const result = await fetchDashboardJSON(DASHBOARD_READ_ENDPOINT + '?action=read_week&week_of=' + encodeURIComponent(weekOf));
   if (!result.current) throw new Error('That week could not be loaded');
   state.allWeeksData = reconcileMembershipSeries([
     ...state.allWeeksData.filter(w => w.week_of !== weekOf),
@@ -3008,7 +3065,7 @@ function hydrateHistoryInBackground(weeks) {
       .reverse()
       .filter(w => !state.allWeeksData.some(loaded => loaded.week_of === w.week_of));
     await loadHistoryBatch(missing, 4, true);
-    if (!state.freshUpload && (state.tab === 'trends' || state.tab === 'chat')) render();
+    if (!state.freshUpload && ['revenue','trends','chat'].includes(state.tab)) render();
   })();
   historyHydrationPromise = run;
   const clear = () => { if (historyHydrationPromise === run) historyHydrationPromise = null; };
@@ -3022,7 +3079,7 @@ async function init() {
   render();
 
   try {
-    const latestResult = await fetchDashboardJSON('/api/read?action=read_latest');
+    const latestResult = await fetchDashboardJSON(DASHBOARD_READ_ENDPOINT + '?action=read_latest');
     if (!latestResult.current) throw new Error('No dashboard data found');
 
     let allData0 = [];
@@ -3040,7 +3097,7 @@ async function init() {
     render();
 
     try {
-      const weeksData = await fetchDashboardJSON('/api/read?action=read_weeks');
+      const weeksData = await fetchDashboardJSON(DASHBOARD_READ_ENDPOINT + '?action=read_weeks');
       const manifestWeeks = (weeksData.weeks || []).reduce((weeks, week) => upsertWeekManifest(weeks, week), []);
       if (manifestWeeks.length) state.weeks = manifestWeeks;
 

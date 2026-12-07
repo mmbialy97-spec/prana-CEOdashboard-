@@ -9,6 +9,7 @@
 //  4. Legacy founder_* keys are treated as active-member compatibility keys.
 // ════════════════════════════════════════════════════════════════
 
+import '../membership-accounting.js';
 const AI_TIMEOUT_MS = 22000;
 
 export default async function handler(req, res) {
@@ -24,7 +25,7 @@ export default async function handler(req, res) {
     if (!data?.week_of) return res.status(400).json({ ok: false, error: 'No data received' });
 
     const historyWeeks = (Array.isArray(data.history) ? data.history : [])
-      .filter(item => item?.week_of)
+      .filter(item => item?.week_of && item.week_of < data.week_of)
       .sort((a, b) => String(a.week_of).localeCompare(String(b.week_of)));
     const previousSummary = historyWeeks.at(-1) || null;
     const previous = previousSummary ? summaryToPrevious(previousSummary) : null;
@@ -43,7 +44,12 @@ export default async function handler(req, res) {
       }
     }
 
-    if (!result) result = buildCalculatedResult(data, historyWeeks);
+    const calculated = buildCalculatedResult(data, historyWeeks);
+    if (!result) result = calculated;
+    result.membership = calculated.membership;
+    result.member_product_counts = data.member_product_counts;
+    result.revenue = { ...result.revenue, ...calculated.revenue };
+    result.membership_audit = data.membership_audit || null;
     result.week_of = data.week_of;
     result.uploaded_at = new Date().toISOString();
 
@@ -62,10 +68,10 @@ function buildSlimData(data, previousSummary) {
     non_autopay_total: data.non_autopay_total,
     mrr: data.mrr,
     total_weekly_revenue: data.total_weekly_revenue,
+    automation_breakdown: data.automation_breakdown || null,
     active_count: data.active_count,
-    new_this_week: data.first_visit_count,
-    cancelled_count: data.cancelled_count,
-    flow_net_growth: data.first_visit_count - data.cancelled_count,
+    membership_source: '03_members_active only. Changes are differences between weekly plan counts, not joins, cancellations or pauses.',
+    membership_rates: globalThis.PranaMembership.RATES,
     first_time_visitors: data.first_time_visitors,
     no_show_count: data.no_show_count,
     avg_founder_visits: data.avg_founder_visits,
@@ -75,8 +81,6 @@ function buildSlimData(data, previousSummary) {
     avg_per_session: data.avg_per_session,
     failed_payments: (data.failed_payments || []).slice(0, 20),
     no_return_members: (data.no_return_members || []).slice(0, 10),
-    cancelled_members: (data.cancelled_members || []).slice(0, 5),
-    new_founder_members: (data.new_founder_members || []).slice(0, 5),
     member_product_counts: data.member_product_counts || {},
     class_data: (data.class_data || []).slice(0, 10),
     class_schedule: (data.class_schedule || []).slice(0, 60),
@@ -132,32 +136,48 @@ function parseClaudeResult(value) {
 }
 
 function summaryToPrevious(summary) {
+  const totals = globalThis.PranaMembership.totals(summary.member_product_counts);
   return {
     week_of: summary.week_of,
     membership: {
-      active_count: number(summary.active_count),
-      new_this_week: number(summary.new_this_week),
-      churned_this_week: number(summary.churned),
-      net_growth: number(summary.net_growth)
+      active_count: totals?.active_count ?? null,
+      net_growth: Number.isFinite(summary.net_growth) ? summary.net_growth : null
     },
-    revenue: { mrr: number(summary.mrr) },
+    revenue: {
+      mrr: totals?.mrr ?? null,
+      total_weekly: Number.isFinite(summary.total_weekly_revenue) ? summary.total_weekly_revenue : null,
+      pack_and_class: Number.isFinite(summary.non_autopay_total) ? summary.non_autopay_total : null,
+      automation_breakdown: summary.automation_breakdown || null
+    },
+    member_product_counts: summary.member_product_counts,
     avg_founder_visits: number(summary.avg_visits),
     health_summary: summary.health || {}
   };
 }
 
+function canCompareMembership(data, previous) {
+  return Boolean(previous && Date.parse(data.week_of) - Date.parse(previous.week_of) === 7 * 86400000 &&
+    globalThis.PranaMembership.totals(data.member_product_counts) && globalThis.PranaMembership.totals(previous.member_product_counts));
+}
+
 function buildCalculatedResult(data, historyWeeks) {
-  const active = number(data.active_count);
-  const joined = number(data.first_visit_count);
-  const churned = number(data.cancelled_count);
-  const flowNet = joined - churned;
+  const totals = globalThis.PranaMembership.totals(data.member_product_counts);
+  if (!totals) throw new Error('Missing active member counts by plan');
+  const active = totals.active_count;
   const previous = historyWeeks.at(-1);
-  const previousActive = previous ? number(previous.active_count) : null;
-  const netGrowth = previousActive == null ? flowNet : active - previousActive;
-  const churnRate = active > 0 ? Math.round(churned / active * 1000) / 10 : 0;
-  const mrr = number(data.mrr);
+  const comparable = canCompareMembership(data, previous);
+  const previousActive = comparable ? globalThis.PranaMembership.totals(previous.member_product_counts).active_count : null;
+  const netGrowth = previousActive == null ? null : active - previousActive;
+  const mrr = totals.mrr;
+  const snapshot = { week_of: data.week_of, member_product_counts: data.member_product_counts, membership: {}, revenue: {} };
+  globalThis.PranaMembership.reconcile(snapshot, previous);
   const totalRevenue = number(data.total_weekly_revenue);
   const nonAutopay = number(data.non_autopay_total);
+  const reportingMonth = reportingMonthForWeek(data.week_of);
+  const monthlyAutomationWeeks = [...historyWeeks, {week_of:data.week_of,non_autopay_total:nonAutopay}]
+    .filter(item => reportingMonthForWeek(item.week_of) === reportingMonth && Number.isFinite(item.non_autopay_total));
+  const monthlyAutomation = Math.round(monthlyAutomationWeeks.reduce((sum,item) => sum + item.non_autopay_total,0) * 100) / 100;
+  const monthlyTotal = Math.round((mrr + monthlyAutomation) * 100) / 100;
   const classData = Array.isArray(data.class_data) ? data.class_data : [];
   const totalVisits = classData.reduce((sum, item) => sum + number(item.visits), 0);
   const classesWithVisits = classData.filter(item => number(item.visits) > 0);
@@ -169,11 +189,11 @@ function buildCalculatedResult(data, historyWeeks) {
   const failedCount = (data.failed_payments || []).length;
   const urgentCount = ['never_visited', 'critical', 'lost']
     .reduce((sum, key) => sum + (data.browser_dorian?.[key] || []).length, 0);
-  const movement = netGrowth > 0 ? `up ${netGrowth}` : netGrowth < 0 ? `down ${Math.abs(netGrowth)}` : 'flat';
-  const historicalGrowth = historyWeeks.map(item => number(item.net_growth));
-  const avgGrowth = Math.round(([...historicalGrowth, netGrowth].reduce((sum, value) => sum + value, 0) / (historicalGrowth.length + 1)) * 10) / 10;
+  const movement = netGrowth == null ? 'not comparable' : netGrowth > 0 ? `up ${netGrowth}` : netGrowth < 0 ? `down ${Math.abs(netGrowth)}` : 'flat';
+  const historicalGrowth = [...historyWeeks.map(item => item.net_growth), netGrowth].filter(Number.isFinite);
+  const avgGrowth = historicalGrowth.length ? Math.round(historicalGrowth.reduce((sum, value) => sum + value, 0) / historicalGrowth.length * 10) / 10 : null;
   const weeksToTarget = avgGrowth > 0 ? Math.ceil(Math.max(800 - active, 0) / avgGrowth) : null;
-  const projection = weeksToTarget == null
+  const projection = avgGrowth == null ? 'No comparable weekly member counts are available for a growth projection.' : weeksToTarget == null
     ? `At the current ${avgGrowth} net members per week, growth must improve before projecting 800 members.`
     : `At the current ${avgGrowth} net members per week, 800 members is approximately ${weeksToTarget} weeks away.`;
 
@@ -181,19 +201,19 @@ function buildCalculatedResult(data, historyWeeks) {
     revenue: {
       total_weekly: totalRevenue,
       mrr,
-      mrr_pct: totalRevenue > 0 ? Math.round(mrr / totalRevenue * 100) : 0,
+      mrr_pct: monthlyTotal > 0 ? Math.round(mrr / monthlyTotal * 100) : 0,
       pack_and_class: nonAutopay,
-      revenue_per_member: active > 0 ? Math.round(totalRevenue / active) : 0,
+      automation_breakdown: validRevenueBreakdown(data.automation_breakdown, nonAutopay),
+      monthly_automation: monthlyAutomation,
+      monthly_total: monthlyTotal,
+      monthly_reporting_weeks: monthlyAutomationWeeks.length,
+      revenue_per_member: active > 0 ? Math.round(mrr / active) : 0,
       arr_at_risk: 0
     },
     membership: {
+      ...snapshot.membership,
       active_count: active,
-      new_this_week: joined,
-      churned_this_week: churned,
       net_growth: netGrowth,
-      other_status_changes: netGrowth - flowNet,
-      churn_rate_pct: churnRate,
-      retention_rate_pct: Math.round((100 - churnRate) * 10) / 10,
       progress_to_800_pct: Math.round(active / 800 * 100),
       failed_payment_count: failedCount
     },
@@ -209,7 +229,7 @@ function buildCalculatedResult(data, historyWeeks) {
     dorian: data.browser_dorian || { critical: [], watch: [], lost: [], win_back: [] },
     intelligence: {
       headline: `Active membership is ${active}, ${movement} from the previous loaded week.`,
-      insight: `${joined} members joined and ${churned} churned this week. Average member visits were ${number(data.avg_founder_visits)} per week.`,
+      insight: `${data.member_product_counts.Founder} Founder, ${data.member_product_counts.Prana} Prana and ${data.member_product_counts['Prana Plus']} Prana Plus active members. Total MRR: $${mrr.toLocaleString('en-US')}.`,
       actions: [
         failedCount ? `Recover ${failedCount} failed member payment${failedCount === 1 ? '' : 's'} this week.` : 'Review membership movement and confirm this week\'s growth owner.',
         `Assign follow-up for ${urgentCount} urgent retention member${urgentCount === 1 ? '' : 's'}.`,
@@ -220,7 +240,7 @@ function buildCalculatedResult(data, historyWeeks) {
     },
     trends_intelligence: {
       trend_summary: `Membership is ${movement} versus the previous loaded week, with an average of ${avgGrowth} net members across the available history.`,
-      churn_diagnosis: `${churned} members churned this week, a ${churnRate}% rate against active membership.`,
+      churn_diagnosis: '',
       engagement_signal: `Average member visits are ${number(data.avg_founder_visits)} per week against a target of 3 or more.`,
       projection,
       trend_actions: [
@@ -231,6 +251,21 @@ function buildCalculatedResult(data, historyWeeks) {
     },
     warnings: []
   };
+}
+
+function validRevenueBreakdown(value, expectedTotal) {
+  const keys = ['fees', 'single_sessions', 'packs', 'other'];
+  if (!value || !keys.every(key => Number.isFinite(value[key]))) return null;
+  const result = Object.fromEntries(keys.map(key => [key, Math.round(value[key] * 100) / 100]));
+  const total = Math.round(Object.values(result).reduce((sum, amount) => sum + amount, 0) * 100) / 100;
+  return Math.abs(total - expectedTotal) < 0.01 ? result : null;
+}
+
+function reportingMonthForWeek(weekOf) {
+  const start = new Date(String(weekOf || '') + 'T00:00:00Z');
+  if (Number.isNaN(start.getTime())) return '';
+  start.setUTCDate(start.getUTCDate() + 6);
+  return start.toISOString().slice(0, 7);
 }
 
 function number(value) {
@@ -261,12 +296,11 @@ IMPORTANT DATA NOTES:
 - mrr = browser-calculated active member MRR (this is the canonical MRR — always use this)
 - non_autopay_total = sum of 01_sales Item Total EXCLUDING Founder/Prana/Prana Plus membership purchases (drop-ins, packs, late fees, no-show fees)
 - sales_total alias = non_autopay_total (same value)
-- total_weekly_revenue = mrr + non_autopay_total (the CEO-level "Weekly Sales" figure)
+- total_weekly_revenue is a legacy compatibility field. Do not present it as weekly sales or total revenue because it mixes monthly MRR with one week of automation revenue.
 - active_count = active Founder + Prana + Prana Plus members
 - member_product_counts = count split for Founder vs Prana vs Prana Plus when available
-- new_this_week = active members who joined THIS WEEK ONLY (not cumulative)
-- cancelled_count = active members who cancelled THIS WEEK ONLY (not cumulative)
-- flow_net_growth = new_this_week minus cancelled_count; this is acquisition/churn flow only
+- Membership counts and MRR use ONLY the active-members CSV. MRR = Founder count * 200 + Prana count * 249 + Prana Plus count * 379.
+- Weekly changes are each plan's active count minus the preceding week's active count. Do not report new joins, cancellations, pauses, churn rates or inferred status changes. Other reports cannot change these membership numbers.
 - avg_founder_visits = average visits per active member this week. Target is 3+/week.
 - avg_member_visits is the same metric as avg_founder_visits; avg_founder_visits is a legacy JSON key and is not Founder-only.
 - health_summary = {green: 3+visits/month, amber: 1-2 visits/month, red: 0 visits or 21+ days absent}
@@ -280,11 +314,9 @@ CALCULATION RULES:
 - mrr is already calculated; do NOT recompute
 - pack_and_class = non_autopay_total
 - mrr_pct = round(mrr / total_weekly_revenue * 100)
-- revenue_per_member = round(total_weekly_revenue / active_count)  ← uses TOTAL revenue, not just MRR
-- net_growth = active_count minus previous_week.active_count when previous_week exists; otherwise use flow_net_growth for the first upload only
-- If net_growth differs from flow_net_growth, the difference is other_status_changes caused by status movement such as Suspended/Declined members returning to Active. Do not call this a calculation mismatch.
-- churned_this_week = cancelled_count
-- churn_rate_pct = round(cancelled_count / active_count * 100, 1)
+- revenue_per_member = round(mrr / active_count), using monthly member revenue only
+- net_growth = this week's total active members minus the preceding consecutive week's total active members. If that week's complete plan counts are missing, the change is unavailable. Never infer causes of that change.
+- Do not calculate churn or cancellation rates from the active snapshots.
 - progress_to_800_pct = round(active_count / 800 * 100)
 - failed_payment_count = length of failed_payments array
 - arr_at_risk = browser-calculated annualised value at risk if these cards aren't fixed
@@ -317,7 +349,7 @@ INTELLIGENCE — CEO LEVEL. Qualitative AND quantitative. Reference active Found
 
 headline: One punchy sentence with the most important business reality. If previous week exists, reference trajectory. If MRR is above 70% of total revenue, lead with that being a HEALTHY signal — do not frame as "missing the target" when the target is hit.
 
-insight: 2-3 sentences comparing trajectory — members, MRR, churn, visits this week vs last week.
+insight: 2-3 sentences comparing active members by plan, MRR, and visits this week vs last week. Do not infer joins, cancellations or pauses.
 
 actions: Exactly 3 actions. Mix of STRATEGIC (CEO decides) and DELEGATION (CEO assigns to team). If failed_payments > 0, one action MUST be to recover those failed payments before they become churn.
 - Do NOT name individual members in actions
@@ -331,7 +363,7 @@ TRENDS INTELLIGENCE — populate based on ${hasHistory ? history.length + ' week
 
 trend_summary: 2 sentences. What is the single most important multi-week pattern? Is the business accelerating, stalling, or declining? Be direct.
 
-churn_diagnosis: 1-2 sentences. Is churn accelerating, stable, or improving? What does the pattern suggest — onboarding failure, engagement drop, or external?
+churn_diagnosis: Leave empty. Only active snapshot changes are measured.
 
 engagement_signal: 1-2 sentences. Is avg_visits/member trending up or down? Flag if it is dropping as a leading indicator of upcoming churn.
 
@@ -340,5 +372,5 @@ projection: Based on average weekly net_growth across all available weeks, state
 trend_actions: Exactly 3 tactical actions driven by the multi-week patterns. Each must reference a specific number from the trend data. Label each as URGENT, THIS WEEK, or THIS MONTH.
 
 RETURN ONLY THIS JSON, NOTHING ELSE:
-{"revenue":{"total_weekly":0,"mrr":0,"mrr_pct":0,"pack_and_class":0,"revenue_per_member":0,"arr_at_risk":0},"membership":{"active_count":0,"new_this_week":0,"churned_this_week":0,"net_growth":0,"churn_rate_pct":0,"retention_rate_pct":0,"progress_to_800_pct":0,"failed_payment_count":0},"attendance":{"avg_fill_rate_pct":0,"total_visits":0,"total_sessions":0,"avg_per_session":0,"no_show_rate_pct":0,"top_classes":[{"name":"","visits":0,"fill_rate_pct":0}],"bottom_classes":[{"name":"","visits":0,"fill_rate_pct":0}]},"dorian":{"critical":[],"watch":[],"lost":[],"win_back":[]},"intelligence":{"headline":"","insight":"","actions":["","",""],"risk":"","bright_spot":""},"trends_intelligence":{"trend_summary":"","churn_diagnosis":"","engagement_signal":"","projection":"","trend_actions":[{"label":"","action":""},{"label":"","action":""},{"label":"","action":""}]},"warnings":[]}`;
+{"revenue":{"total_weekly":0,"mrr":0,"mrr_pct":0,"pack_and_class":0,"revenue_per_member":0,"arr_at_risk":0},"membership":{"active_count":0,"net_growth":null,"progress_to_800_pct":0,"failed_payment_count":0},"attendance":{"avg_fill_rate_pct":0,"total_visits":0,"total_sessions":0,"avg_per_session":0,"no_show_rate_pct":0,"top_classes":[{"name":"","visits":0,"fill_rate_pct":0}],"bottom_classes":[{"name":"","visits":0,"fill_rate_pct":0}]},"dorian":{"critical":[],"watch":[],"lost":[],"win_back":[]},"intelligence":{"headline":"","insight":"","actions":["","",""],"risk":"","bright_spot":""},"trends_intelligence":{"trend_summary":"","churn_diagnosis":"","engagement_signal":"","projection":"","trend_actions":[{"label":"","action":""},{"label":"","action":""},{"label":"","action":""}]},"warnings":[]}`;
 }
